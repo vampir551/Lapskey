@@ -263,7 +263,7 @@ class Daemon:
         if not text or not text.strip():
             return
         if len(keys) < self.cfg.auto.live_min_length:
-            if self.detector.pronoun_convert(text, lang) is None:
+            if self.detector.short_convert(text, lang) is None:
                 return
         decision = self.detector.live_convert(
             text,
@@ -336,7 +336,11 @@ class Daemon:
         if not text or not text.strip():
             return
         if len(word.keys) < self.cfg.auto.min_word_length:
-            if self.detector.pronoun_convert(text, lang) is None:
+            # The word is already finished by Space, so a short common word
+            # may be converted even if it resembles a prefix of a longer word.
+            if self.detector.short_convert(
+                text, lang, allow_source_prefix=True
+            ) is None:
                 return
         decision = self.detector.convert_text(
             text,

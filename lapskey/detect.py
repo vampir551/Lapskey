@@ -63,7 +63,7 @@ COMMON_WORDS = {
         делать сделать идти прийти дать взять стать жить пить спать сидеть
         стоять лежать смотреть слушать ждать искать найти открыть закрыть
         начать кончить работать учить учиться играть любить помогать
-        сегодня вчера завтра сейчас очень просто извините также поэтому
+        сегодня вчера завтра сейчас очень просто извините также поэтому ещё
         который которая которое которые весь вся всё плохо мало быстро
         медленно утром вечером ночью извини здравствуй доброе
         """.split()
@@ -83,7 +83,7 @@ COMMON_WORDS = {
         start finish study learn play love help house home city water earth
         country question answer book language friend family child woman man
         mother father brother sister son daughter head eye heart soul thought
-        name number history system program computer
+        name number history system program computer yes ok hi hey bye
         """.split()
     ),
 }
@@ -564,17 +564,20 @@ class Detector:
         _converted, decision = self._convert_chunk(word, threshold, force)
         return decision
 
-    def pronoun_convert(
+    def short_convert(
         self,
         text: str,
         source_lang: str,
         force: bool = False,
+        max_common_length: int = 3,
+        allow_source_prefix: bool = False,
     ) -> WordDecision | None:
-        """Convert a pronoun typed in the wrong layout.
+        """Convert a pronoun or a short common word typed in the wrong layout.
 
-        Pronoun forms are whitelisted per language.  The shortcut applies only
-        when the source text is not a common word/pronoun of its own language,
-        so real words such as Russian "и" or "это" are never touched.
+        Pronoun forms and very short high-frequency words are whitelisted per
+        language.  The shortcut applies only when the source text is not a
+        common word/pronoun of its own language, so real words such as Russian
+        "и", "это" or "go" are never touched.
         """
         if source_lang not in ("ru", "en") or not text:
             return None
@@ -600,11 +603,27 @@ class Detector:
         # layouts where punctuation was typed literally.
         full = mapping.translate_text(text, target)
         letters_only = mapping.translate_letters(text, target)
-        candidate = None
+        pronoun_candidate: str | None = None
+        common_candidate: str | None = None
         for form in (full, letters_only):
-            if form.lower() in PRONOUNS[target]:
-                candidate = form
-                break
+            lower = form.lower()
+            if pronoun_candidate is None and lower in PRONOUNS[target]:
+                pronoun_candidate = form
+            if (
+                common_candidate is None
+                and len(form) <= max_common_length
+                and lower in COMMON_WORDS[target]
+            ):
+                common_candidate = form
+        candidate = pronoun_candidate
+        if candidate is None and common_candidate is not None:
+            # A common short word may itself be a prefix of a longer word in
+            # the source language ("ghb" is the start of "ghbdtn" / "привет").
+            # For live mode wait unless the source cannot be a prefix; after a
+            # finished word (Space) convert_text may allow it.
+            prefix = self.is_prefix(text, source) or self.is_prefix(letters, source)
+            if allow_source_prefix or not prefix or len(common_candidate) <= 2:
+                candidate = common_candidate
         if candidate is None:
             return None
         return WordDecision(
@@ -660,7 +679,7 @@ class Detector:
         """
         if source_lang not in ("ru", "en") or not text:
             return None
-        pronoun = self.pronoun_convert(text, source_lang)
+        pronoun = self.short_convert(text, source_lang)
         if pronoun is not None:
             return pronoun
         if len(text) < min_length or not WORD_RE.search(text):
@@ -774,7 +793,9 @@ class Detector:
                 converted_score=0.0,
             )
 
-        pronoun = self.pronoun_convert(chunk, script, force)
+        pronoun = self.short_convert(
+            chunk, script, force, allow_source_prefix=True
+        )
         if pronoun is not None:
             return pronoun.converted, pronoun
 

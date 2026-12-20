@@ -115,6 +115,40 @@ class DetectorTests(unittest.TestCase):
         self.assertIsNotNone(live)
         self.assertEqual(live.converted, "можно")
 
+    def test_short_common_words(self):
+        cases = {
+            "пщ": "go",
+            "тщ": "no",
+            "нуы": "yes",
+            "щл": "ok",
+            "lf": "да",
+            "ye": "ну",
+            "yt": "не",
+            "yf": "на",
+            "djn": "вот",
+            "rfr": "как",
+        }
+        for original, expected in cases.items():
+            with self.subTest(original=original):
+                decision = self.detector.convert_text(
+                    original, threshold=5.0, source_lang=mapping.script_of(original)
+                )
+                self.assertTrue(decision.changed)
+                self.assertEqual(decision.converted, expected)
+                live = self.detector.live_convert(
+                    original, mapping.script_of(original), 4, 6.0
+                )
+                self.assertIsNotNone(live)
+                self.assertEqual(live.converted, expected)
+        for correct in ("go", "no", "да", "ну", "не", "вот", "как", "yes"):
+            self.assertFalse(
+                self.detector.convert_text(
+                    correct,
+                    threshold=5.0,
+                    source_lang=mapping.script_of(correct),
+                ).changed
+            )
+
     def test_prefixes(self):
         self.assertTrue(self.detector.is_prefix("прив", "ru"))
         self.assertTrue(self.detector.is_prefix("ghbdtn", "en") is False)

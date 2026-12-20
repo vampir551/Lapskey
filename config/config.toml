@@ -49,7 +49,7 @@ enabled = false
 # live     - convert while typing, after a short pause
 # both     - live while typing + boundary after Space
 mode = "both"
-# Short pronouns (я, мы, ты, он, ...) are checked regardless of the minimums.
+# Short pronouns and common words (я, мы, go, no, ...) are checked regardless of the minimums.
 min_word_length = 3
 score_threshold = 5.0
 delay_ms = 140

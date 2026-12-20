@@ -867,7 +867,7 @@ class SettingsDialog:
                     30,
                 )
                 self.auto_live_min.setToolTip(
-                    "Короткие местоимения (я, мы, ты, он, ...) проверяются "
+                    "Короткие местоимения и частые слова (я, мы, go, no, ...) проверяются "
                     "независимо от минимальной длины."
                 )
                 self.auto_live_delay = self._spin(
@@ -890,7 +890,7 @@ class SettingsDialog:
                     form, "После пробела: минимальная длина:", self.cfg.auto.min_word_length, 2, 30
                 )
                 self.auto_min.setToolTip(
-                    "Короткие местоимения (я, мы, ты, он, ...) проверяются "
+                    "Короткие местоимения и частые слова (я, мы, go, no, ...) проверяются "
                     "независимо от минимальной длины."
                 )
                 self.auto_threshold = self._dspin(
