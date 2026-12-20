@@ -63,9 +63,9 @@ systemctl --user restart lapskey-tray
 Собирает архивы релиза из текущего `git HEAD`:
 
 ```bash
-./scripts/build-release.sh 0.3.0
+./scripts/build-release.sh 0.4.0
 ```
 
-Создаёт `dist/lapskey-0.3.0.tar.gz`, стабильный `dist/lapskey.tar.gz` и
+Создаёт `dist/lapskey-0.4.0.tar.gz`, стабильный `dist/lapskey.tar.gz` и
 `dist/SHA256SUMS`. Обычно запускается автоматически из
 `.github/workflows/release.yml` при пуше тега `v*`.

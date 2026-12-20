@@ -483,6 +483,16 @@ class Daemon:
             return await self.revert(source=str(request.get("source", "cli")))
         if command == "status":
             return await self.status()
+        if command == "windows":
+            windows = (
+                self.active_windows.windows()
+                if self.active_windows is not None
+                else []
+            )
+            return {
+                "ok": True,
+                "windows": [window.as_dict() for window in windows],
+            }
         if command == "reload":
             await self._reload()
             return {"ok": True, "message": "configuration reloaded"}

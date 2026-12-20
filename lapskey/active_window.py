@@ -71,9 +71,52 @@ function lapskeyReport(win) {
     }
 }
 
+function lapskeyReportWindows() {
+    try {
+        var list = workspace.windowList();
+        var arr = [];
+        for (var i = 0; i < list.length; i++) {
+            var w = list[i];
+            if (!w || w.deleted || w.desktopWindow || w.dock || w.splash ||
+                w.notification || w.tooltip || w.popupWindow || w.menu ||
+                w.dropdownMenu || w.appletPopup || w.onScreenDisplay) {
+                continue;
+            }
+            var cls = String(w.resourceClass || "");
+            var desktop = String(w.desktopFileName || "");
+            if (!cls && !desktop) {
+                continue;
+            }
+            arr.push({
+                cls: cls,
+                name: String(w.resourceName || ""),
+                desktop: desktop,
+                pid: Number(w.pid || 0),
+                caption: String(w.caption || "")
+            });
+        }
+        callDBus(
+            lapskeyService,
+            lapskeyPath,
+            lapskeyInterface,
+            "UpdateWindows",
+            JSON.stringify(arr)
+        );
+    } catch (e) {
+        // Window list is best-effort; active window tracking still works.
+    }
+}
+
 lapskeyReport(workspace.activeWindow);
+lapskeyReportWindows();
 workspace.windowActivated.connect(function(win) {
     lapskeyReport(win);
+});
+workspace.windowAdded.connect(function(win) {
+    lapskeyReportWindows();
+});
+workspace.windowRemoved.connect(function(win) {
+    lapskeyReportWindows();
 });
 """
 
@@ -163,6 +206,208 @@ def is_excluded(active: ActiveWindow | None, patterns: Iterable[str]) -> bool:
     return False
 
 
+@dataclass(frozen=True)
+class AppEntry:
+    name: str
+    patterns: tuple[str, ...]
+    aliases: frozenset[str]
+    source: str  # running | installed | custom
+    detail: str = ""
+
+
+def _read_desktop_entry(path: Path) -> dict[str, str]:
+    data: dict[str, str] = {}
+    in_entry = False
+    try:
+        lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return data
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("["):
+            if stripped == "[Desktop Entry]":
+                in_entry = True
+                continue
+            if in_entry:
+                break
+            continue
+        if not in_entry or "=" not in stripped:
+            continue
+        key, value = stripped.split("=", 1)
+        data[key.strip()] = value.strip()
+    return data
+
+
+def installed_apps(directories: Iterable[Path] | None = None) -> list[AppEntry]:
+    if directories is None:
+        dirs: list[Path] = [Path.home() / ".local/share/applications"]
+        for base in os.environ.get(
+            "XDG_DATA_DIRS", "/usr/local/share:/usr/share"
+        ).split(":"):
+            if base:
+                dirs.append(Path(base) / "applications")
+        dirs.extend(
+            [
+                Path.home() / ".local/share/flatpak/exports/share/applications",
+                Path("/var/lib/flatpak/exports/share/applications"),
+            ]
+        )
+    else:
+        dirs = list(directories)
+    result: list[AppEntry] = []
+    seen_names: set[str] = set()
+    seen_aliases: set[str] = set()
+    skip_exec = {
+        "env",
+        "sh",
+        "bash",
+        "flatpak",
+        "python",
+        "python3",
+        "java",
+        "wine",
+        "steam",
+        "gtk-launch",
+    }
+    for directory in dirs:
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.glob("*.desktop")):
+            if path.name in seen_names:
+                continue
+            data = _read_desktop_entry(path)
+            if not data:
+                continue
+            if data.get("Type", "Application") != "Application":
+                continue
+            if data.get("NoDisplay", "").lower() == "true":
+                continue
+            if data.get("Hidden", "").lower() == "true":
+                continue
+            name = (
+                data.get("Name[ru]")
+                or data.get("Name")
+                or data.get("Name[en]")
+                or path.stem
+            ).strip()
+            if not name:
+                continue
+            stem = path.name[: -len(".desktop")]
+            patterns: list[str] = []
+            startup = data.get("StartupWMClass", "").strip()
+            if startup:
+                patterns.append(startup)
+            if stem and stem.lower() not in {p.lower() for p in patterns}:
+                patterns.append(stem)
+            if not startup:
+                exec_line = data.get("Exec", "").strip()
+                if exec_line:
+                    token = exec_line.split()[0].strip("\"'")
+                    base = Path(token).name
+                    if (
+                        base
+                        and base not in skip_exec
+                        and base.lower() not in {p.lower() for p in patterns}
+                    ):
+                        patterns.append(base)
+            if not patterns:
+                continue
+            aliases: set[str] = set()
+            for pattern in patterns:
+                aliases |= app_variants(pattern)
+            if not aliases:
+                continue
+            primary = patterns[0].lower()
+            if primary in seen_aliases:
+                continue
+            seen_names.add(path.name)
+            seen_aliases |= {p.lower() for p in patterns}
+            result.append(
+                AppEntry(
+                    name=name,
+                    patterns=tuple(patterns),
+                    aliases=frozenset(aliases),
+                    source="installed",
+                    detail=stem,
+                )
+            )
+    result.sort(key=lambda entry: entry.name.casefold())
+    return result
+
+
+def running_apps(windows: Iterable[dict]) -> list[AppEntry]:
+    result: list[AppEntry] = []
+    seen_aliases: set[str] = set()
+    for window in windows:
+        if not isinstance(window, dict):
+            continue
+        resource_class = str(window.get("resource_class") or "").strip()
+        resource_name = str(window.get("resource_name") or "").strip()
+        desktop_file = str(window.get("desktop_file") or "").strip()
+        caption = str(window.get("caption") or "").strip()
+        if resource_class.lower() in ("lapskey", "plasmashell"):
+            continue
+        pattern = resource_class or resource_name or desktop_file
+        if not pattern:
+            continue
+        identifiers = window.get("identifiers")
+        aliases: set[str] = set()
+        if isinstance(identifiers, (list, tuple, set)):
+            aliases = {str(item).lower() for item in identifiers if item}
+        if not aliases:
+            aliases = app_variants(pattern)
+        if seen_aliases & aliases:
+            continue
+        seen_aliases |= aliases
+        display = caption if caption and len(caption) <= 48 else pattern
+        result.append(
+            AppEntry(
+                name=display,
+                patterns=(pattern,),
+                aliases=frozenset(aliases),
+                source="running",
+                detail=pattern,
+            )
+        )
+    return result
+
+
+def build_app_choices(
+    running: Iterable[AppEntry],
+    installed: Iterable[AppEntry],
+    selected: Iterable[str],
+) -> list[AppEntry]:
+    running_list = list(running)
+    running_aliases: set[str] = set()
+    for entry in running_list:
+        running_aliases |= set(entry.aliases)
+    choices: list[AppEntry] = list(running_list)
+    for entry in installed:
+        if entry.aliases & running_aliases:
+            continue
+        choices.append(entry)
+    matched: set[str] = set()
+    for pattern in selected:
+        if not isinstance(pattern, str) or not pattern.strip():
+            continue
+        variants = app_variants(pattern)
+        if any(entry.aliases & variants for entry in choices):
+            matched |= variants
+            continue
+        choices.append(
+            AppEntry(
+                name=pattern,
+                patterns=(pattern,),
+                aliases=frozenset(variants),
+                source="custom",
+                detail="вручную",
+            )
+        )
+    return choices
+
+
 class ActiveWindowTracker:
     def __init__(
         self,
@@ -172,6 +417,7 @@ class ActiveWindowTracker:
         self.loop = loop
         self.on_change = on_change
         self.current_window: ActiveWindow | None = None
+        self._windows: list[ActiveWindow] = []
         self.error: str | None = None
         self.service_running = False
         self.script_loaded = False
@@ -191,6 +437,10 @@ class ActiveWindowTracker:
     def current(self) -> ActiveWindow | None:
         with self._state_lock:
             return self.current_window
+
+    def windows(self) -> list[ActiveWindow]:
+        with self._state_lock:
+            return list(self._windows)
 
     def excluded(self, patterns: Iterable[str]) -> bool:
         return is_excluded(self.current(), patterns)
@@ -232,6 +482,35 @@ class ActiveWindowTracker:
             with contextlib.suppress(RuntimeError):
                 self.loop.call_soon_threadsafe(self.on_change, active)
 
+    def _receive_windows(self, payload: str) -> None:
+        import json
+
+        try:
+            raw = json.loads(str(payload or "[]"))
+        except (TypeError, ValueError):
+            return
+        if not isinstance(raw, list):
+            return
+        windows: list[ActiveWindow] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            try:
+                pid = int(item.get("pid") or 0)
+            except (TypeError, ValueError):
+                pid = 0
+            active = ActiveWindow(
+                resource_class=str(item.get("cls") or ""),
+                resource_name=str(item.get("name") or ""),
+                desktop_file=str(item.get("desktop") or ""),
+                pid=pid,
+                caption=str(item.get("caption") or ""),
+            )
+            if active.identifiers:
+                windows.append(active)
+        with self._state_lock:
+            self._windows = windows
+
     def _start_service_thread(self) -> bool:
         if self._thread is not None and self._thread.is_alive():
             return self.service_running
@@ -270,6 +549,12 @@ class ActiveWindowTracker:
                             pid,
                             caption,
                         )
+
+                    @dbus.service.method(
+                        INTERFACE, in_signature="s", out_signature=""
+                    )
+                    def UpdateWindows(self, payload):
+                        tracker._receive_windows(payload)
 
                 service = _Service(bus, OBJECT_PATH)
                 glib_loop = GLib.MainLoop()

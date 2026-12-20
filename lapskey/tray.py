@@ -20,6 +20,13 @@ import sys
 from pathlib import Path
 
 from . import __version__, config as config_mod
+from .active_window import (
+    AppEntry,
+    app_variants,
+    build_app_choices,
+    installed_apps,
+    running_apps,
+)
 from .config import Config
 from .detect import read_user_words, write_user_words
 
@@ -509,6 +516,8 @@ class SettingsDialog:
             QHBoxLayout,
             QLabel,
             QLineEdit,
+            QListWidget,
+            QListWidgetItem,
             QMessageBox,
             QPlainTextEdit,
             QPushButton,
@@ -559,6 +568,102 @@ class SettingsDialog:
                     "Нажмите ещё раз, чтобы заменить, или закройте окно."
                 )
                 self.accept()
+
+        class _AppPicker(QDialog):
+            def __init__(self, parent, choices: list[AppEntry], selected: list[str]):
+                super().__init__(parent)
+                self.setWindowTitle("Программы-исключения")
+                self.setModal(True)
+                self.resize(620, 560)
+                self._choices = choices
+                self._items: list[tuple[QListWidgetItem, AppEntry]] = []
+
+                layout = QVBoxLayout(self)
+                intro = QLabel(
+                    "Отметьте программы, где автоматическое переключение должно "
+                    "быть выключено. Ручные клавиши F12 / Shift+F12 / Ctrl+Alt+P "
+                    "работают в любой программе."
+                )
+                intro.setWordWrap(True)
+                layout.addWidget(intro)
+
+                self.search = QLineEdit()
+                self.search.setPlaceholderText("Поиск по названию или идентификатору…")
+                layout.addWidget(self.search)
+
+                self.list = QListWidget()
+                layout.addWidget(self.list, 1)
+
+                selected_variants: set[str] = set()
+                for pattern in selected:
+                    selected_variants |= app_variants(pattern)
+
+                for choice in choices:
+                    if choice.source == "running":
+                        prefix = "● "
+                    elif choice.source == "custom":
+                        prefix = "✎ "
+                    else:
+                        prefix = ""
+                    label = f"{prefix}{choice.name}"
+                    if (
+                        choice.source != "custom"
+                        and choice.detail
+                        and choice.detail.casefold() != choice.name.casefold()
+                    ):
+                        label += f"  —  {choice.detail}"
+                    item = QListWidgetItem(label)
+                    item.setFlags(
+                        item.flags() | Qt.ItemFlag.ItemIsUserCheckable
+                    )
+                    checked = bool(choice.aliases & selected_variants)
+                    item.setCheckState(
+                        Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+                    )
+                    item.setToolTip(
+                        f"{choice.name}\n"
+                        f"Идентификаторы: {', '.join(choice.patterns)}"
+                    )
+                    self.list.addItem(item)
+                    self._items.append((item, choice))
+
+                self.search.textChanged.connect(self._filter)
+
+                buttons = QDialogButtonBox(
+                    QDialogButtonBox.StandardButton.Ok
+                    | QDialogButtonBox.StandardButton.Cancel
+                )
+                buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Готово")
+                buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Отмена")
+                buttons.accepted.connect(self.accept)
+                buttons.rejected.connect(self.reject)
+                layout.addWidget(buttons)
+
+            def _filter(self, text: str) -> None:
+                query = text.strip().casefold()
+                for item, choice in self._items:
+                    haystack = " ".join(
+                        (
+                            choice.name,
+                            choice.detail,
+                            " ".join(choice.patterns),
+                        )
+                    ).casefold()
+                    item.setHidden(bool(query) and query not in haystack)
+
+            def selected_patterns(self) -> list[str]:
+                result: list[str] = []
+                seen: set[tuple[str, ...]] = set()
+                for item, choice in self._items:
+                    if item.checkState() != Qt.CheckState.Checked:
+                        continue
+                    for pattern in choice.patterns:
+                        key = tuple(sorted(app_variants(pattern)))
+                        if not key or key in seen:
+                            continue
+                        seen.add(key)
+                        result.append(pattern)
+                return result
 
         class _Dialog(QDialog):
             def __init__(self, cfg: Config, parent=None, initial_tab: int = 0):
@@ -721,6 +826,32 @@ class SettingsDialog:
                         f"<b>Авторежим:</b> {auto}",
                     ]
                 )
+                active = status.get("active_window") or {}
+                if active:
+                    ident = (
+                        active.get("resource_class")
+                        or active.get("resource_name")
+                        or active.get("desktop_file")
+                        or "—"
+                    )
+                    caption = active.get("caption") or ""
+                    extra = f" ({caption})" if caption else ""
+                    suppressed = (
+                        " — авторежим выключен"
+                        if status.get("active_excluded")
+                        else ""
+                    )
+                    rows.append(
+                        f"<b>Активная программа:</b> "
+                        f"{html.escape(str(ident))}{html.escape(str(extra))}"
+                        f"{suppressed}"
+                    )
+                excluded_apps = status.get("exclude_apps") or []
+                if excluded_apps:
+                    rows.append(
+                        "<b>Исключения авторежима:</b> "
+                        + html.escape(", ".join(str(x) for x in excluded_apps))
+                    )
                 if dictionaries:
                     rows.append("<b>Словари:</b>")
                     rows.extend(
@@ -912,23 +1043,46 @@ class SettingsDialog:
                     120000,
                     " мс",
                 )
-                self.auto_exclude_apps = QPlainTextEdit(
-                    "\n".join(self.cfg.auto.exclude_apps)
+                self.auto_exclude_apps = list(self.cfg.auto.exclude_apps)
+                self.auto_exclude_view = QPlainTextEdit(
+                    "\n".join(self.auto_exclude_apps)
                 )
-                self.auto_exclude_apps.setPlaceholderText(
-                    "по одной в строке: dota2, firefox, telegramdesktop"
+                self.auto_exclude_view.setReadOnly(True)
+                self.auto_exclude_view.setPlaceholderText("программы не выбраны")
+                self.auto_exclude_view.setFixedHeight(76)
+                form.addRow(
+                    "Не включать авторежим в программах:", self.auto_exclude_view
                 )
-                self.auto_exclude_apps.setFixedHeight(72)
-                form.addRow("Не включать авторежим в программах:", self.auto_exclude_apps)
+                pick_apps_button = QPushButton("Выбрать программы…")
+                pick_apps_button.clicked.connect(self._pick_exclude_apps)
+                form.addRow("", pick_apps_button)
                 apps_hint = QLabel(
-                    "В этих программах live-режим и исправление после пробела "
-                    "выключены. Ручные клавиши F12 / Shift+F12 / Ctrl+Alt+P "
-                    "продолжают работать. Можно указать имя окна (resourceClass), "
-                    "например dota2, firefox или org.telegram.desktop."
+                    "В выбранных программах live-режим и исправление после "
+                    "пробела выключены. Ручные клавиши F12 / Shift+F12 / "
+                    "Ctrl+Alt+P продолжают работать."
                 )
                 apps_hint.setWordWrap(True)
                 form.addRow(apps_hint)
                 return page
+
+            def _pick_exclude_apps(self):
+                response = daemon_request({"cmd": "windows"}, timeout=1.5)
+                windows = (
+                    response.get("windows") or []
+                    if isinstance(response, dict) and response.get("ok")
+                    else []
+                )
+                running = running_apps(windows)
+                installed = installed_apps()
+                choices = build_app_choices(
+                    running, installed, self.auto_exclude_apps
+                )
+                picker = _AppPicker(self, choices, self.auto_exclude_apps)
+                if picker.exec() == QDialog.DialogCode.Accepted:
+                    self.auto_exclude_apps = picker.selected_patterns()
+                    self.auto_exclude_view.setPlainText(
+                        "\n".join(self.auto_exclude_apps)
+                    )
 
             def _tab_dictionary(self):
                 page = QWidget()
@@ -1285,9 +1439,7 @@ class SettingsDialog:
                 cfg.auto.score_threshold = self.auto_threshold.value()
                 cfg.auto.delay_ms = self.auto_delay.value()
                 cfg.auto.revert_window_ms = self.auto_revert_window.value()
-                cfg.auto.exclude_apps = parse_list(
-                    self.auto_exclude_apps.toPlainText()
-                )
+                cfg.auto.exclude_apps = list(self.auto_exclude_apps)
 
                 cfg.keyboard.devices = parse_list(self.devices.text())
                 cfg.keyboard.exclude = parse_list(self.exclude.text())
@@ -1420,14 +1572,9 @@ class TrayController:
                         _lapskey_binary(), ["revert", "--quiet"]
                     )
                 )
-                self.exclude_app_action = QAction(
-                    "Добавить активную программу в исключения авторежима"
-                )
+                self.exclude_app_action = QAction("Программы-исключения…")
                 self.exclude_app_action.triggered.connect(
-                    lambda: _run_detached(
-                        _lapskey_binary(),
-                        ["apps", "add", "--active", "--quiet"],
-                    )
+                    lambda: self.open_settings(4)
                 )
                 self.menu.addAction(self.fix_action)
                 self.menu.addAction(self.force_action)
