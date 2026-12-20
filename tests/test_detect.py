@@ -149,6 +149,24 @@ class DetectorTests(unittest.TestCase):
                 ).changed
             )
 
+    def test_foreign_words_not_in_dictionary(self):
+        # "dota" typed with the Russian layout is "вщеф".  It is not in the
+        # dictionary, but must still be converted as a plausible foreign word.
+        decision = self.detector.convert_text(
+            "вщеф", threshold=5.0, source_lang="ru"
+        )
+        self.assertTrue(decision.changed)
+        self.assertEqual(decision.converted, "dota")
+        live = self.detector.live_convert("вщеф", "ru", 4, 6.0)
+        self.assertIsNotNone(live)
+        self.assertEqual(live.converted, "dota")
+        self.assertFalse(
+            self.detector.convert_text(
+                "dota", threshold=5.0, source_lang="en"
+            ).changed
+        )
+        self.assertIsNone(self.detector.live_convert("вще", "ru", 4, 6.0))
+
     def test_prefixes(self):
         self.assertTrue(self.detector.is_prefix("прив", "ru"))
         self.assertTrue(self.detector.is_prefix("ghbdtn", "en") is False)

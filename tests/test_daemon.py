@@ -500,6 +500,48 @@ class DaemonFlowTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(layouts.ensured, ["en"])
 
+    async def test_boundary_foreign_word(self):
+        monitor = FakeMonitor()
+        layouts = FakeLayouts("ru")
+        injector = FakeInjector()
+        daemon = make_daemon(monitor, layouts, FakeClipboard(), injector)
+        daemon.cfg.auto.enabled = True
+        daemon.cfg.auto.delay_ms = 0
+
+        await daemon._auto_fix(
+            BufferWord(keys=word_keys("вщеф", "ru"), separator=" ")
+        )
+
+        self.assertEqual(injector.calls[0], ("backspaces", 5))
+        kind, keys = injector.calls[1]
+        self.assertEqual(kind, "type")
+        self.assertEqual(
+            [code for code, _shift in keys][:-1],
+            [k.code for k in word_keys("dota", "en")],
+        )
+        self.assertEqual(layouts.ensured, ["en"])
+
+    async def test_live_foreign_word(self):
+        monitor = FakeMonitor()
+        layouts = FakeLayouts("ru")
+        injector = FakeInjector()
+        daemon = make_daemon(monitor, layouts, FakeClipboard(), injector)
+        daemon.cfg.auto.enabled = True
+        daemon.cfg.auto.live_enabled = True
+        daemon.cfg.auto.live_delay_ms = 0
+        daemon._live_gen = 1
+
+        await daemon._live_after(1, word_keys("вщеф", "ru"))
+
+        self.assertEqual(injector.calls[0], ("backspaces", 4))
+        kind, keys = injector.calls[1]
+        self.assertEqual(kind, "type")
+        self.assertEqual(
+            [code for code, _shift in keys],
+            [k.code for k in word_keys("dota", "en")],
+        )
+        self.assertEqual(layouts.ensured, ["en"])
+
     async def test_auto_mode_converts_last_word(self):
         cfg_word = BufferWord(keys=word_keys("ghbdtn", "en"), separator=" ")
         monitor = FakeMonitor()

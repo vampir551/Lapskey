@@ -702,10 +702,14 @@ class Detector:
         )
         if candidate == text or not candidate.isalpha():
             return None
-        if not self.is_prefix(candidate, target):
-            return None
-        if converted_score - original_score < threshold:
-            return None
+        fallback = self._foreign_word_fallback(
+            text, candidate, source, target, original_score, converted_score
+        )
+        if not fallback:
+            if not self.is_prefix(candidate, target):
+                return None
+            if converted_score - original_score < threshold:
+                return None
         return WordDecision(
             original=text,
             converted=candidate,
@@ -735,6 +739,38 @@ class Detector:
         # Short inflected/rare words may not be in the dictionary.  Allow them
         # only when the source text is clearly impossible in its own language.
         return source_score < 0 and score >= 2.5
+
+    def _foreign_word_fallback(
+        self,
+        text: str,
+        candidate: str,
+        source: str,
+        target: str,
+        original_score: float,
+        converted_score: float,
+    ) -> bool:
+        """Accept a pronounceable foreign word/name not present in dictionaries.
+
+        Example: "dota" typed in the Russian layout is "вщеф".  Neither the
+        source nor the candidate is a dictionary word, but the source is not
+        even a valid Russian prefix and the Latin form scores clearly better
+        as English (and is a prefix of dictionary words such as "dotage").
+        """
+        if not text.isalpha() or not candidate.isalpha():
+            return False
+        lower_source = text.lower()
+        if self.is_word(lower_source, source) or self.is_prefix(lower_source, source):
+            return False
+        if self.is_user_word(lower_source, source):
+            return False
+        if converted_score - original_score < 1.5 or converted_score <= 0:
+            return False
+        lower_candidate = candidate.lower()
+        if self.is_word(lower_candidate, target) or self._is_inflected(lower_candidate, target):
+            return True
+        if self.is_prefix(lower_candidate, target) and converted_score >= 2.5:
+            return True
+        return converted_score >= 3.0
 
     def _convert_chunk(
         self,
@@ -820,6 +856,10 @@ class Detector:
             convert = force or (
                 plausible and (best_score - original_score) >= threshold
             )
+            if not convert and self._foreign_word_fallback(
+                chunk, candidate, script, target, original_score, best_score
+            ):
+                convert = True
 
         decision = WordDecision(
             original=chunk,
