@@ -193,6 +193,30 @@ class MonitorBufferTests(unittest.IsolatedAsyncioTestCase):
         press(monitor2, KEY["F12"])
         self.assertFalse(monitor2.force_gesture_recent())
 
+    async def test_live_callback_and_text_counter(self):
+        seen = []
+        monitor = self.make(on_live=seen.append)
+        base = monitor.text_event_counter()
+        type_word(monitor, "gh")
+        await asyncio.sleep(0)
+        self.assertEqual(monitor.text_event_counter(), base + 2)
+        self.assertIsNotNone(seen[-1])
+        self.assertEqual(len(seen[-1]), 2)
+        press(monitor, KEY["SPACE"])
+        press(monitor, KEY["SPACE"], 0)
+        await asyncio.sleep(0)
+        self.assertIsNone(seen[-1])
+        self.assertEqual(monitor.text_event_counter(), base + 3)
+
+    async def test_live_callback_cleared_on_reset(self):
+        seen = []
+        monitor = self.make(on_live=seen.append)
+        type_word(monitor, "gh")
+        await asyncio.sleep(0)
+        monitor.reset()
+        await asyncio.sleep(0)
+        self.assertIsNone(seen[-1])
+
     async def test_hotkey_callback(self):
         hits = []
         monitor = self.make(

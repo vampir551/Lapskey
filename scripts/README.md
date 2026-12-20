@@ -16,7 +16,7 @@
 | `--no-system` | не трогать `/etc`, группу `input` и udev |
 | `--no-service` | не включать и не запускать сервисы |
 | `--no-tray` | не устанавливать автозапуск трея |
-| `--no-hotkeys` | не регистрировать `F12` / `Shift+F12` |
+| `--no-hotkeys` | не регистрировать `F12` / `Shift+F12` / `Ctrl+Alt+P` |
 | `--force-config` | перезаписать `config.toml` (со старым бэкапом) |
 | `--force-hotkeys` | перезаписать уже занятые горячие клавиши |
 | `--dry-run` | показать действия без изменений |
@@ -47,6 +47,10 @@ lapskey status
 lapskey doctor
 lapskey trigger
 lapskey trigger --force
+lapskey revert
+lapskey words list
+lapskey words add ghbdtn --lang en
+lapskey words remove ghbdtn --lang en
 systemctl --user restart lapskey
 systemctl --user restart lapskey-tray
 ```
@@ -56,9 +60,9 @@ systemctl --user restart lapskey-tray
 Собирает архивы релиза из текущего `git HEAD`:
 
 ```bash
-./scripts/build-release.sh 0.1.0
+./scripts/build-release.sh 0.2.0
 ```
 
-Создаёт `dist/lapskey-0.1.0.tar.gz`, стабильный `dist/lapskey.tar.gz` и
+Создаёт `dist/lapskey-0.2.0.tar.gz`, стабильный `dist/lapskey.tar.gz` и
 `dist/SHA256SUMS`. Обычно запускается автоматически из
 `.github/workflows/release.yml` при пуше тега `v*`.

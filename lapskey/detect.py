@@ -15,6 +15,7 @@ easier question than general language detection.
 
 from __future__ import annotations
 
+import bisect
 import logging
 import os
 import re
@@ -134,6 +135,34 @@ SUFFIXES = {
 
 MAX_DICT_FILE_BYTES = 32 * 1024 * 1024
 
+
+def user_words_path(lang: str) -> Path:
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "lapskey" / f"words_{lang}.txt"
+
+
+def read_user_words(lang: str) -> list[str]:
+    path = user_words_path(lang)
+    if not path.is_file():
+        return []
+    words: set[str] = set()
+    try:
+        for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            word = line.strip().lower()
+            if word and not word.startswith("#") and word.isalpha():
+                words.add(word)
+    except OSError:
+        return []
+    return sorted(words)
+
+
+def write_user_words(lang: str, words: list[str] | set[str]) -> Path:
+    path = user_words_path(lang)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    clean = sorted({word.strip().lower() for word in words if word.strip().isalpha()})
+    path.write_text("\n".join(clean) + ("\n" if clean else ""), encoding="utf-8")
+    return path
+
 # A converted candidate must look like a real word, not merely "better" than
 # the source.  Without this, typing gibberish such as "dfrty" was converted to
 # the equally meaningless "вакен" just because the numbers were slightly higher.
@@ -215,11 +244,15 @@ class Detector:
         self,
         extra_files: list[str] | None = None,
         auto_detect: bool = True,
+        load_user_words: bool = True,
     ) -> None:
         self._words: dict[str, set[str]] = {"ru": set(), "en": set()}
+        self._user_words: dict[str, set[str]] = {"ru": set(), "en": set()}
+        self._sorted: dict[str, list[str]] = {}
         self._dicts_loaded = False
         self._extra_files = list(extra_files or [])
         self._auto_detect = auto_detect
+        self._load_user_words = load_user_words
         self._dict_sources: list[str] = []
 
     # ------------------------------------------------------------------ dicts
@@ -287,7 +320,23 @@ class Detector:
 
         for lang, words in COMMON_WORDS.items():
             self._words[lang].update(words)
+        if self._load_user_words:
+            for lang in ("ru", "en"):
+                user = set(read_user_words(lang))
+                self._user_words[lang] = user
+                self._words[lang].update(user)
+                if user:
+                    self._dict_sources.append(f"{lang}:user words (+{len(user)})")
+        self._sorted.clear()
         log.info("dictionaries: %s", ", ".join(self._dict_sources) or "built-in only")
+
+    def reload_dictionaries(self) -> None:
+        self._dicts_loaded = False
+        self._words = {"ru": set(), "en": set()}
+        self._user_words = {"ru": set(), "en": set()}
+        self._sorted = {}
+        self._dict_sources = []
+        self.load_dictionaries()
 
     @staticmethod
     def _read_hunspell(path: Path) -> set[str]:
@@ -321,6 +370,51 @@ class Detector:
     def _is_word(self, word: str, lang: str) -> bool:
         self.load_dictionaries()
         return word in self._words[lang]
+
+    def is_word(self, word: str, lang: str) -> bool:
+        return self._is_word(word.lower(), lang)
+
+    def is_user_word(self, word: str, lang: str) -> bool:
+        self.load_dictionaries()
+        return word.lower() in self._user_words[lang]
+
+    def is_prefix(self, word: str, lang: str) -> bool:
+        """True if ``word`` starts at least one known word of ``lang``."""
+        self.load_dictionaries()
+        lower = word.lower()
+        if not lower:
+            return False
+        words = self._sorted.get(lang)
+        if words is None:
+            words = sorted(self._words[lang])
+            self._sorted[lang] = words
+        index = bisect.bisect_left(words, lower)
+        return index < len(words) and words[index].startswith(lower)
+
+    def add_user_word(self, word: str, lang: str) -> Path | None:
+        clean = word.strip().lower()
+        if not clean or not clean.isalpha() or lang not in ("ru", "en"):
+            return None
+        words = set(read_user_words(lang))
+        words.add(clean)
+        path = write_user_words(lang, words)
+        self.load_dictionaries()
+        self._user_words[lang].add(clean)
+        self._words[lang].add(clean)
+        self._sorted.pop(lang, None)
+        return path
+
+    def remove_user_word(self, word: str, lang: str) -> Path | None:
+        clean = word.strip().lower()
+        if lang not in ("ru", "en"):
+            return None
+        words = set(read_user_words(lang))
+        if clean not in words:
+            return None
+        words.discard(clean)
+        path = write_user_words(lang, words)
+        self.reload_dictionaries()
+        return path
 
     def _is_inflected(self, word: str, lang: str) -> bool:
         if len(word) < 4:
@@ -416,6 +510,50 @@ class Detector:
         _converted, decision = self._convert_chunk(word, threshold, force)
         return decision
 
+    def live_convert(
+        self,
+        text: str,
+        source_lang: str,
+        min_length: int = 4,
+        threshold: float = 6.0,
+    ) -> WordDecision | None:
+        """Convert a word prefix while the user is still typing.
+
+        Called only after a pause in typing.  The source word must look
+        impossible in its current language (not a word and not a prefix of
+        one), while the other layout must be a valid word or prefix.
+        """
+        if source_lang not in ("ru", "en"):
+            return None
+        if len(text) < min_length or not text.isalpha():
+            return None
+        source = mapping.script_of(text)
+        if source is None or source != source_lang:
+            return None
+        if self.is_word(text, source) or self.is_prefix(text, source):
+            return None
+        if self.is_user_word(text, source):
+            return None
+        target = mapping.other_script(source)
+        candidate = mapping.translate_letters(text, target)
+        if candidate == text:
+            return None
+        if not self.is_prefix(candidate, target):
+            return None
+        original_score = self.score(text, source)
+        converted_score = self.score(candidate, target)
+        if converted_score - original_score < threshold:
+            return None
+        return WordDecision(
+            original=text,
+            converted=candidate,
+            source=source,
+            target=target,
+            convert=True,
+            original_score=original_score,
+            converted_score=converted_score,
+        )
+
     def score_text(self, text: str, lang: str) -> float:
         """Sum of word scores; punctuation is ignored."""
         return sum(self.score(match.group(0), lang) for match in WORD_RE.finditer(text))
@@ -480,6 +618,18 @@ class Detector:
         if script is None:
             return chunk, None
         target = mapping.other_script(script)
+
+        letters = "".join(WORD_RE.findall(chunk))
+        if not force and (self.is_user_word(letters, script) or self.is_user_word(chunk, script)):
+            return chunk, WordDecision(
+                original=chunk,
+                converted=chunk,
+                source=script,
+                target=target,
+                convert=False,
+                original_score=0.0,
+                converted_score=0.0,
+            )
 
         letters_only = mapping.translate_letters(chunk, target)
         full = mapping.translate_text(chunk, target)

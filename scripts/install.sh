@@ -245,6 +245,8 @@ if (( ! DRY_RUN )); then
         "$PROJECT_DIR/desktop/lapskey-command.desktop" > "$DESKTOP_DIR/net.local.lapskey.desktop"
     sed "s|/usr/bin/env lapskey-force|$BIN_DIR/lapskey-force|g" \
         "$PROJECT_DIR/desktop/lapskey-force.desktop" > "$DESKTOP_DIR/net.local.lapskey-force.desktop"
+    sed "s|/usr/bin/env lapskey|$BIN_DIR/lapskey|g" \
+        "$PROJECT_DIR/desktop/lapskey-revert.desktop" > "$DESKTOP_DIR/net.local.lapskey-revert.desktop"
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1 || true
     fi
@@ -260,6 +262,7 @@ ok "ярлыки установлены"
 HOTKEYS_SET=0
 F12=16777275
 SHIFT_F12=50331707
+CTRL_ALT_P=201326672
 
 kde_available() {
     command -v gdbus >/dev/null 2>&1 \
@@ -302,6 +305,7 @@ if (( INSTALL_HOTKEYS )); then
         info "настраиваю горячие клавиши KDE"
         register_shortcut "net.local.lapskey.desktop" "LapSKey" "$F12"
         register_shortcut "net.local.lapskey-force.desktop" "LapSKey Force" "$SHIFT_F12"
+        register_shortcut "net.local.lapskey-revert.desktop" "LapSKey Revert" "$CTRL_ALT_P"
     else
         warn "KDE kglobalaccel недоступен — назначьте F12/Shift+F12 вручную"
     fi
@@ -323,6 +327,7 @@ DESKTOP_FILE=$DESKTOP_DIR/lapskey.desktop
 TRAY_DESKTOP_FILE=$DESKTOP_DIR/lapskey-tray.desktop
 COMMAND_DESKTOP_FILE=$DESKTOP_DIR/net.local.lapskey.desktop
 FORCE_DESKTOP_FILE=$DESKTOP_DIR/net.local.lapskey-force.desktop
+REVERT_DESKTOP_FILE=$DESKTOP_DIR/net.local.lapskey-revert.desktop
 CONFIG_FILE=$CONFIG_FILE
 HOTKEYS_SET=$HOTKEYS_SET
 EOF
@@ -348,6 +353,7 @@ ${BOLD}LapSKey установлен.${OFF}
 
   Умное исправление:        F12
   Принудительное:           Shift+F12
+  Вернуть слово:            Ctrl+Alt+P
   Изменить клавиши:         трей → «Настройки…» → «Клавиши»
 
   Команды:

@@ -93,9 +93,18 @@ class FixConfig:
 @dataclass
 class AutoConfig:
     enabled: bool = False
+    # boundary - convert a finished word after Space
+    # live     - convert while typing, after a short pause
+    # both     - live while typing + boundary after Space
+    mode: str = "both"
     min_word_length: int = 3
     score_threshold: float = 5.0
     delay_ms: int = 140
+    live_enabled: bool = True
+    live_min_length: int = 4
+    live_delay_ms: int = 350
+    live_threshold: float = 6.0
+    revert_window_ms: int = 15000
 
 
 @dataclass
@@ -197,6 +206,7 @@ def _validate(cfg: Config) -> None:
         "input.acquisition": (cfg.input.acquisition, {"auto", "buffer", "clipboard"}),
         "fix.mode": (cfg.fix.mode, {"smart", "always"}),
         "fix.insert": (cfg.fix.insert, {"auto", "keys", "clipboard"}),
+        "auto.mode": (cfg.auto.mode, {"boundary", "live", "both"}),
     }
     for name, (value, allowed) in choices.items():
         if value not in allowed:
@@ -318,12 +328,21 @@ layout_switch_timeout_ms = 500
 modifier_release_timeout_ms = 3000
 
 [auto]
-# Automatic conversion of the last word after Space.  Off by default because
-# false positives are much more annoying than a missed fix.
+# Automatic conversion.  Off by default because false positives are much more
+# annoying than a missed fix.
 enabled = false
+# boundary - convert a finished word after Space
+# live     - convert while typing, after a short pause
+# both     - live while typing + boundary after Space
+mode = "both"
 min_word_length = 3
 score_threshold = 5.0
 delay_ms = 140
+live_enabled = true
+live_min_length = 4
+live_delay_ms = 350
+live_threshold = 6.0
+revert_window_ms = 15000
 
 [keyboard]
 devices = []                    # empty = every readable keyboard

@@ -1,5 +1,10 @@
 import asyncio
+import os
+import tempfile
+import time
 import unittest
+from unittest import mock
+from pathlib import Path
 
 from lapskey.config import Config
 from lapskey.daemon import Daemon
@@ -52,6 +57,7 @@ class FakeMonitor:
         self.force_gesture = force_gesture
         self.shift_down = shift_held
         self.reset_count = 0
+        self.text_seq = 0
         self.error = None
 
     def force_gesture_recent(self, window=2.0):
@@ -75,8 +81,12 @@ class FakeMonitor:
     def event_counter(self):
         return 0
 
+    def text_event_counter(self):
+        return self.text_seq
+
     def reset(self):
         self.reset_count += 1
+        self.text_seq += 1
         self.word = None
         self.selection = False
 
@@ -140,7 +150,7 @@ def make_daemon(monitor, layouts, clipboard, injector):
     cfg.input.copy_probe = False
     cfg.fix.insert = "keys"
     daemon = Daemon(cfg)
-    daemon.detector = Detector(auto_detect=False)
+    daemon.detector = Detector(auto_detect=False, load_user_words=False)
     daemon.monitor = monitor
     daemon.layouts = layouts
     daemon.clipboard = clipboard
@@ -274,6 +284,102 @@ class DaemonFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["converted"], "ghbdtn")
         self.assertEqual(layouts.ensured, ["en"])
 
+
+    async def test_live_fix_converts_prefix(self):
+        monitor = FakeMonitor()
+        layouts = FakeLayouts("en")
+        injector = FakeInjector()
+        daemon = make_daemon(monitor, layouts, FakeClipboard(), injector)
+        daemon.cfg.auto.enabled = True
+        daemon.cfg.auto.live_enabled = True
+        daemon.cfg.auto.live_delay_ms = 0
+        daemon.cfg.auto.live_min_length = 4
+        daemon._live_gen = 1
+
+        await daemon._live_after(1, word_keys("ghbd", "en"))
+
+        self.assertEqual(injector.calls[0], ("backspaces", 4))
+        kind, keys = injector.calls[1]
+        self.assertEqual(kind, "type")
+        self.assertEqual(
+            [code for code, _shift in keys], [k.code for k in word_keys("прив", "ru")]
+        )
+        self.assertEqual(layouts.ensured, ["ru"])
+        self.assertIsNotNone(daemon._last_auto_fix)
+        self.assertEqual(daemon._last_auto_fix["kind"], "live")
+        self.assertEqual(daemon._last_auto_fix["original"], "ghbd")
+        self.assertEqual(daemon._last_auto_fix["converted"], "прив")
+
+    async def test_revert_restores_word_and_adds_exception(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"XDG_CONFIG_HOME": tmp}
+        ):
+            monitor = FakeMonitor()
+            layouts = FakeLayouts("en")
+            injector = FakeInjector()
+            daemon = make_daemon(monitor, layouts, FakeClipboard(), injector)
+            daemon.cfg.auto.enabled = True
+            daemon.cfg.auto.live_enabled = True
+            daemon.cfg.auto.live_delay_ms = 0
+            daemon._live_gen = 1
+            await daemon._live_after(1, word_keys("ghbd", "en"))
+            injector.calls.clear()
+            layouts.ensured.clear()
+
+            result = await daemon.revert()
+
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["reverted"], "ghbd")
+            self.assertEqual(injector.calls[0], ("backspaces", 4))
+            kind, keys = injector.calls[1]
+            self.assertEqual(kind, "type")
+            self.assertEqual(
+                [code for code, _shift in keys],
+                [k.code for k in word_keys("ghbd", "en")],
+            )
+            self.assertEqual(layouts.ensured, ["en"])
+            self.assertIsNotNone(result["dictionary"])
+            self.assertEqual(
+                Path(result["dictionary"]).read_text(encoding="utf-8").strip(),
+                "ghbd",
+            )
+            self.assertIsNone(daemon._last_auto_fix)
+
+    async def test_revert_rejected_after_text_changed(self):
+        monitor = FakeMonitor()
+        layouts = FakeLayouts("en")
+        injector = FakeInjector()
+        daemon = make_daemon(monitor, layouts, FakeClipboard(), injector)
+        daemon.cfg.auto.enabled = True
+        daemon.cfg.auto.live_enabled = True
+        daemon.cfg.auto.live_delay_ms = 0
+        daemon._live_gen = 1
+        await daemon._live_after(1, word_keys("ghbd", "en"))
+        monitor.text_seq += 1
+
+        result = await daemon.revert()
+
+        self.assertFalse(result["ok"])
+        self.assertIn("изменился", result["error"])
+
+    async def test_revert_rejected_after_window(self):
+        monitor = FakeMonitor()
+        layouts = FakeLayouts("en")
+        injector = FakeInjector()
+        daemon = make_daemon(monitor, layouts, FakeClipboard(), injector)
+        daemon.cfg.auto.enabled = True
+        daemon.cfg.auto.live_enabled = True
+        daemon.cfg.auto.live_delay_ms = 0
+        daemon.cfg.auto.revert_window_ms = 1000
+        daemon._live_gen = 1
+        await daemon._live_after(1, word_keys("ghbd", "en"))
+        daemon._last_auto_fix["time"] = time.monotonic() - 5.0
+
+        result = await daemon.revert()
+
+        self.assertFalse(result["ok"])
+        self.assertIn("окно", result["error"])
+
     async def test_auto_mode_converts_last_word(self):
         cfg_word = BufferWord(keys=word_keys("ghbdtn", "en"), separator=" ")
         monitor = FakeMonitor()
@@ -292,6 +398,38 @@ class DaemonFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(kind, "type")
         self.assertEqual([code for code, _ in keys][-1], KEY["SPACE"])
         self.assertEqual(layouts.ensured, ["ru"])
+
+    async def test_boundary_auto_fix_can_be_reverted(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"XDG_CONFIG_HOME": tmp}
+        ):
+            cfg_word = BufferWord(keys=word_keys("ghbdtn", "en"), separator=" ")
+            monitor = FakeMonitor()
+            layouts = FakeLayouts("en")
+            injector = FakeInjector()
+            daemon = make_daemon(monitor, layouts, FakeClipboard(), injector)
+            daemon.cfg.auto.enabled = True
+            daemon.cfg.auto.delay_ms = 0
+
+            await daemon._auto_fix(cfg_word)
+            injector.calls.clear()
+            layouts.ensured.clear()
+
+            result = await daemon.revert()
+
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["reverted"], "ghbdtn")
+            self.assertEqual(
+                injector.calls[0], ("backspaces", len("привет") + 1)
+            )
+            kind, keys = injector.calls[1]
+            self.assertEqual(kind, "type")
+            self.assertEqual(keys[-1][0], KEY["SPACE"])
+            self.assertEqual(layouts.ensured, ["en"])
+            self.assertEqual(
+                Path(result["dictionary"]).read_text(encoding="utf-8").split(),
+                ["ghbdtn"],
+            )
 
 
 if __name__ == "__main__":

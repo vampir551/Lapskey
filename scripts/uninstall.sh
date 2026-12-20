@@ -74,7 +74,7 @@ if (( ! ASSUME_YES )); then
     echo "  - приложение $APP_DIR"
     echo "  - команды $BIN_DIR/lapskey, $BIN_DIR/lapskey-force"
     echo "  - ярлыки LapSKey"
-    echo "  - привязки F12 / Shift+F12 в KDE"
+    echo "  - привязки F12 / Shift+F12 / Ctrl+Alt+P в KDE"
     if (( ! KEEP_CONFIG )); then
         echo "  - конфигурация $CONFIG_DIR"
     fi
@@ -108,7 +108,8 @@ run rm -rf "$APP_DIR"
 run rm -f "$DESKTOP_DIR/lapskey.desktop" \
          "$DESKTOP_DIR/lapskey-tray.desktop" \
          "$DESKTOP_DIR/net.local.lapskey.desktop" \
-         "$DESKTOP_DIR/net.local.lapskey-force.desktop"
+         "$DESKTOP_DIR/net.local.lapskey-force.desktop" \
+         "$DESKTOP_DIR/net.local.lapskey-revert.desktop"
 RUNTIME="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 run rm -f "$RUNTIME/lapskey.sock" "$RUNTIME/lapskey-tray.lock"
 if command -v update-desktop-database >/dev/null 2>&1; then
@@ -138,6 +139,7 @@ if command -v gdbus >/dev/null 2>&1; then
     }
     clear_shortcut "net.local.lapskey.desktop" "LapSKey"
     clear_shortcut "net.local.lapskey-force.desktop" "LapSKey Force"
+    clear_shortcut "net.local.lapskey-revert.desktop" "LapSKey Revert"
     ok "привязки сняты"
 else
     warn "gdbus не найден — проверьте привязки в настройках KDE"

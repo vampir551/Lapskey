@@ -1,6 +1,10 @@
+import os
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
-from lapskey.detect import Detector
+from lapskey.detect import Detector, read_user_words
 from lapskey import mapping
 
 
@@ -9,7 +13,7 @@ class DetectorTests(unittest.TestCase):
     def setUpClass(cls):
         # auto_detect=False keeps the test independent from installed hunspell
         # dictionaries; the built-in mini dictionary must be enough here.
-        cls.detector = Detector(auto_detect=False)
+        cls.detector = Detector(auto_detect=False, load_user_words=False)
 
     def convert(self, text, force=False):
         return self.detector.convert_text(text, threshold=1.5, force=force)
@@ -74,6 +78,47 @@ class DetectorTests(unittest.TestCase):
         self.assertEqual(self.convert("z").converted, "я")
         self.assertFalse(self.convert("я").changed)
         self.assertFalse(self.convert("a").changed)
+
+
+    def test_prefixes(self):
+        self.assertTrue(self.detector.is_prefix("прив", "ru"))
+        self.assertTrue(self.detector.is_prefix("ghbdtn", "en") is False)
+        self.assertFalse(self.detector.is_prefix("ghbd", "en"))
+
+    def test_live_convert(self):
+        decision = self.detector.live_convert("ghbd", "en", 4, 6.0)
+        self.assertIsNotNone(decision)
+        self.assertTrue(decision.convert)
+        self.assertEqual(decision.converted, "прив")
+
+        full = self.detector.live_convert("ghbdtn", "en", 4, 6.0)
+        self.assertIsNotNone(full)
+        self.assertEqual(full.converted, "привет")
+
+        # Already a valid Russian prefix / word: do not touch it.
+        self.assertIsNone(self.detector.live_convert("прив", "ru", 4, 6.0))
+        self.assertIsNone(self.detector.live_convert("привет", "ru", 4, 6.0))
+        self.assertIsNone(self.detector.live_convert("hello", "en", 4, 6.0))
+        # Too short for live mode.
+        self.assertIsNone(self.detector.live_convert("ghb", "en", 4, 6.0))
+
+    def test_user_words_disable_live_and_smart(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"XDG_CONFIG_HOME": tmp}
+        ):
+            detector = Detector(auto_detect=False, load_user_words=True)
+            detector.add_user_word("ghbdtn", "en")
+            self.assertEqual(read_user_words("en"), ["ghbdtn"])
+            self.assertTrue(detector.is_user_word("ghbdtn", "en"))
+            # "ghbd" is now a prefix of an excluded word -> live waits.
+            self.assertIsNone(detector.live_convert("ghbd", "en", 4, 6.0))
+            self.assertFalse(detector.convert_text("ghbdtn").changed)
+            # Force still wins over the exception.
+            self.assertTrue(detector.convert_text("ghbdtn", force=True).changed)
+
+            detector.remove_user_word("ghbdtn", "en")
+            self.assertEqual(read_user_words("en"), [])
+            self.assertIsNotNone(detector.live_convert("ghbd", "en", 4, 6.0))
 
     def test_round_trip_of_frequent_words(self):
         # Sanity check: a correctly typed word must not be converted, while its

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=LapSKey Revert
+Exec=/usr/bin/env lapskey revert --quiet
+Icon=edit-undo
+NoDisplay=true
+StartupNotify=false
+X-KDE-GlobalAccel-CommandShortcut=true

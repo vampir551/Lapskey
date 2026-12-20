@@ -12,7 +12,7 @@ from pathlib import Path
 
 from . import __version__, config as config_mod, mapping
 from .config import Config
-from .detect import Detector
+from .detect import Detector, read_user_words
 from .layout import KdeLayouts
 from .util import LapsKeyError, decode, run_command, which
 
@@ -113,6 +113,62 @@ def cmd_trigger(args: argparse.Namespace, cfg: Config) -> int:
         if not args.quiet:
             print(f"lapskey: {exc}", file=sys.stderr)
         return 1
+
+
+def cmd_revert(args: argparse.Namespace, cfg: Config) -> int:
+    async def go() -> int:
+        result = await _request({"cmd": "revert", "source": "cli"})
+        if not result.get("ok"):
+            if not getattr(args, "quiet", False):
+                print(f"Ошибка: {result.get('error', 'неизвестная ошибка')}", file=sys.stderr)
+            return 1
+        if not getattr(args, "quiet", False):
+            print(
+                f"Возвращено: «{result.get('previous', '')}» → "
+                f"«{result.get('reverted', '')}»"
+            )
+            if result.get("dictionary"):
+                print(f"Добавлено в словарь: {result['dictionary']}")
+        return 0
+
+    try:
+        return asyncio.run(go())
+    except LapsKeyError as exc:
+        if not getattr(args, "quiet", False):
+            print(f"lapskey: {exc}", file=sys.stderr)
+        return 1
+
+
+def cmd_words(args: argparse.Namespace, cfg: Config) -> int:
+    if args.action == "list":
+        for lang in ("ru", "en"):
+            words = read_user_words(lang)
+            print(f"[{lang}] {len(words)}")
+            for word in words:
+                print(word)
+        return 0
+    if not args.word or args.lang not in ("ru", "en"):
+        print("нужно указать слово и --lang ru|en", file=sys.stderr)
+        return 2
+    detector = Detector(
+        extra_files=cfg.dictionaries.files,
+        auto_detect=cfg.dictionaries.auto_detect,
+    )
+    if args.action == "add":
+        path = detector.add_user_word(args.word, args.lang)
+    else:
+        path = detector.remove_user_word(args.word, args.lang)
+    if path is None:
+        print("слово не изменено (нужны только буквы и существующее слово)", file=sys.stderr)
+        return 1
+    print(f"{args.action}: {args.word} [{args.lang}] -> {path}")
+    async def reload_daemon() -> None:
+        try:
+            await _request({"cmd": "reload"}, timeout=15.0)
+        except LapsKeyError:
+            pass
+    asyncio.run(reload_daemon())
+    return 0
 
 
 def cmd_status(args: argparse.Namespace, cfg: Config) -> int:
@@ -486,6 +542,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     convert.add_argument("--json", action="store_true")
 
+    revert = sub.add_parser("revert", help="вернуть последнее автоисправление и добавить слово в словарь")
+    revert.add_argument("--quiet", action="store_true")
+
+    words = sub.add_parser("words", help="пользовательский словарь исключений")
+    words.add_argument("action", choices=["list", "add", "remove"])
+    words.add_argument("word", nargs="?")
+    words.add_argument("--lang", choices=["ru", "en"])
+
     status = sub.add_parser("status", help="состояние демона")
     status.add_argument("--json", action="store_true")
 
@@ -515,6 +579,8 @@ def main(argv: list[str] | None = None) -> int:
     handlers = {
         "run": cmd_run,
         "trigger": cmd_trigger,
+        "revert": cmd_revert,
+        "words": cmd_words,
         "status": cmd_status,
         "convert": cmd_convert,
         "stop": cmd_stop,

@@ -21,6 +21,7 @@ from pathlib import Path
 
 from . import __version__, config as config_mod
 from .config import Config
+from .detect import read_user_words, write_user_words
 
 APP_NAME = "LapSKey"
 log = logging.getLogger(__name__)
@@ -254,7 +255,15 @@ def bindings_info() -> dict[str, object]:
             "LapSKey Force",
         ]
     )
-    return {"smart": smart, "force": force}
+    revert = query_binding(
+        [
+            "net.local.lapskey-revert.desktop",
+            "_launch",
+            "LapSKey Revert",
+            "LapSKey Revert",
+        ]
+    )
+    return {"smart": smart, "force": force, "revert": revert}
 
 
 _ICON_CACHE: dict[tuple[bool, str | None], object] = {}
@@ -382,7 +391,18 @@ FORCE_ACTION = [
     "LapSKey Force",
     "LapSKey Force",
 ]
+REVERT_ACTION = [
+    "net.local.lapskey-revert.desktop",
+    "_launch",
+    "LapSKey Revert",
+    "LapSKey Revert",
+]
 SHIFT_BIT = 0x02000000
+CTRL_BIT = 0x04000000
+ALT_BIT = 0x08000000
+META_BIT = 0x10000000
+MODIFIER_MASK = SHIFT_BIT | CTRL_BIT | ALT_BIT | META_BIT
+REVERT_DEFAULT_CODE = CTRL_BIT | ALT_BIT | 0x50  # Ctrl+Alt+P
 
 
 def _kde_set_shortcut(action_id: list[str], keys: list[int]) -> bool:
@@ -439,10 +459,20 @@ def apply_hotkey(code: int | None) -> tuple[bool, str]:
     return False, "не удалось изменить привязку в KDE"
 
 
+def apply_revert_hotkey(code: int | None) -> tuple[bool, str]:
+    if code is not None and not (code & MODIFIER_MASK):
+        return False, "для возврата нужна комбинация с модификатором"
+    ok = _kde_set_shortcut(REVERT_ACTION, [] if code is None else [code])
+    if not ok:
+        return False, "не удалось изменить привязку в KDE"
+    return True, "снята" if code is None else format_qt_key(code)
+
+
 def bindings_text(info: dict[str, object]) -> str:
     smart = info.get("smart")
     force = info.get("force")
-    if smart is None or force is None:
+    revert = info.get("revert")
+    if smart is None or force is None or revert is None:
         return (
             "KDE kglobalaccel недоступен.\n"
             "Проверьте, что приложение запущено в сессии KDE Plasma."
@@ -454,9 +484,13 @@ def bindings_text(info: dict[str, object]) -> str:
         force_text = "назначено: " + ", ".join(force)
     else:
         force_text = "отдельная привязка не задана; используется Shift + основная"
+    revert_text = (
+        "назначено: " + ", ".join(revert) if revert else "не назначено"
+    )
     return (
         f"<b>Основная клавиша:</b> {smart_text}<br>"
-        f"<b>Принудительно:</b> {force_text}"
+        f"<b>Принудительно:</b> {force_text}<br>"
+        f"<b>Вернуть слово:</b> {revert_text}"
     )
 
 
@@ -531,6 +565,7 @@ class SettingsDialog:
                 super().__init__(parent)
                 self.cfg = cfg
                 self._pending_hotkey: int | None = None
+                self._pending_revert: int | None = None
                 self.setWindowTitle(f"{APP_NAME} — настройки")
                 self.resize(680, 640)
 
@@ -541,6 +576,7 @@ class SettingsDialog:
                 tabs.addTab(self._tab_fix(), "Исправление")
                 tabs.addTab(self._tab_input(), "Ввод")
                 tabs.addTab(self._tab_auto(), "Авторежим")
+                tabs.addTab(self._tab_dictionary(), "Словарь")
                 tabs.addTab(self._tab_keys(), "Клавиши")
                 tabs.addTab(self._tab_advanced(), "Дополнительно")
                 tabs.setCurrentIndex(max(0, min(initial_tab, tabs.count() - 1)))
@@ -807,21 +843,92 @@ class SettingsDialog:
             def _tab_auto(self):
                 page, form = self._page()
                 self.auto_enabled = self._check(
-                    form, "Автоисправление после пробела:", self.cfg.auto.enabled
+                    form,
+                    "Автоисправление (включить):",
+                    self.cfg.auto.enabled,
+                )
+                self.auto_mode = self._combo(
+                    form,
+                    "Режим:",
+                    ["both", "live", "boundary"],
+                    self.cfg.auto.mode,
+                )
+                self.auto_mode.setToolTip(
+                    "boundary — после пробела; live — во время набора; both — оба"
+                )
+                self.auto_live_enabled = self._check(
+                    form, "Переключать во время набора (live):", self.cfg.auto.live_enabled
+                )
+                self.auto_live_min = self._spin(
+                    form,
+                    "Live: минимальная длина:",
+                    self.cfg.auto.live_min_length,
+                    2,
+                    30,
+                )
+                self.auto_live_delay = self._spin(
+                    form,
+                    "Live: пауза (мс):",
+                    self.cfg.auto.live_delay_ms,
+                    50,
+                    3000,
+                    " мс",
+                )
+                self.auto_live_threshold = self._dspin(
+                    form,
+                    "Live: порог уверенности:",
+                    self.cfg.auto.live_threshold,
+                    0.0,
+                    30.0,
+                    0.1,
                 )
                 self.auto_min = self._spin(
-                    form, "Минимальная длина слова:", self.cfg.auto.min_word_length, 2, 30
+                    form, "После пробела: минимальная длина:", self.cfg.auto.min_word_length, 2, 30
                 )
                 self.auto_threshold = self._dspin(
                     form,
-                    "Порог уверенности:",
+                    "После пробела: порог:",
                     self.cfg.auto.score_threshold,
                     0.0,
                     30.0,
                     0.1,
                 )
                 self.auto_delay = self._spin(
-                    form, "Задержка (мс):", self.cfg.auto.delay_ms, 0, 2000, " мс"
+                    form, "После пробела: задержка (мс):", self.cfg.auto.delay_ms, 0, 2000, " мс"
+                )
+                self.auto_revert_window = self._spin(
+                    form,
+                    "Окно возврата (мс):",
+                    self.cfg.auto.revert_window_ms,
+                    1000,
+                    120000,
+                    " мс",
+                )
+                return page
+
+            def _tab_dictionary(self):
+                page = QWidget()
+                layout = QVBoxLayout(page)
+                hint = QLabel(
+                    "Слова-исключения: если слово добавлено сюда, режимы с "
+                    "автопереключением и умный F12 не будут его менять. "
+                    "После автоисправления нажмите «Вернуть слово» — исходное "
+                    "слово автоматически попадёт в словарь своей раскладки."
+                )
+                hint.setWordWrap(True)
+                layout.addWidget(hint)
+                layout.addWidget(QLabel("Русские исключения (words_ru.txt):"))
+                self.words_ru = QPlainTextEdit("\n".join(read_user_words("ru")))
+                self.words_ru.setPlaceholderText("одно слово в строке")
+                layout.addWidget(self.words_ru)
+                layout.addWidget(QLabel("Английские исключения (words_en.txt):"))
+                self.words_en = QPlainTextEdit("\n".join(read_user_words("en")))
+                self.words_en.setPlaceholderText("одно слово в строке")
+                layout.addWidget(self.words_en)
+                layout.addWidget(
+                    QLabel(
+                        "Файлы: ~/.config/lapskey/words_ru.txt и words_en.txt"
+                    )
                 )
                 return page
 
@@ -831,7 +938,9 @@ class SettingsDialog:
                 layout.addWidget(
                     QLabel(
                         "Основная клавиша запускает умное исправление.<br>"
-                        "<b>Принудительная замена — Shift + основная клавиша.</b>"
+                        "<b>Принудительная замена — Shift + основная клавиша.</b><br>"
+                        "<b>Вернуть слово</b> отменяет последнее автоисправление "
+                        "и добавляет слово в словарь исключений."
                         "<br><br>"
                         "Клавиши можно менять здесь, не открывая настройки KDE. "
                         "Shift зарезервирован: он превращает основную клавишу в "
@@ -848,6 +957,11 @@ class SettingsDialog:
                     "Принудительно:",
                     QLabel("Shift + основная клавиша (автоматически)"),
                 )
+                self.revert_value = QLabel("проверка…")
+                self.revert_value.setTextInteractionFlags(
+                    Qt.TextInteractionFlag.TextSelectableByMouse
+                )
+                form.addRow("Вернуть слово:", self.revert_value)
                 layout.addLayout(form)
 
                 self.bindings_label = QLabel("Проверка привязки…")
@@ -868,6 +982,18 @@ class SettingsDialog:
                 row.addWidget(apply_button)
                 row.addWidget(clear)
                 layout.addLayout(row)
+
+                row_revert = QHBoxLayout()
+                record_revert = QPushButton("Записать «Вернуть»…")
+                record_revert.clicked.connect(self._record_revert)
+                apply_revert = QPushButton("Применить «Вернуть»")
+                apply_revert.clicked.connect(self._apply_revert)
+                clear_revert = QPushButton("Убрать «Вернуть»")
+                clear_revert.clicked.connect(self._clear_revert)
+                row_revert.addWidget(record_revert)
+                row_revert.addWidget(apply_revert)
+                row_revert.addWidget(clear_revert)
+                layout.addLayout(row_revert)
 
                 row2 = QHBoxLayout()
                 refresh = QPushButton("Обновить")
@@ -897,6 +1023,15 @@ class SettingsDialog:
                         self.hotkey_value.setText(", ".join(smart))
                     else:
                         self.hotkey_value.setText("не назначено")
+                    revert = info.get("revert")
+                    if self._pending_revert is not None:
+                        self.revert_value.setText(
+                            f"{format_qt_key(self._pending_revert)} (не применено)"
+                        )
+                    elif revert:
+                        self.revert_value.setText(", ".join(revert))
+                    else:
+                        self.revert_value.setText("не назначено")
                 except Exception as exc:  # noqa: BLE001 - UI must not crash
                     self.bindings_label.setText(f"Не удалось проверить: {exc}")
 
@@ -948,6 +1083,54 @@ class SettingsDialog:
                 self._refresh_bindings()
                 QMessageBox.information(self, APP_NAME, "Горячие клавиши сняты.")
 
+            def _record_revert(self):
+                grab = _KeyGrab(self)
+                if grab.exec() != QDialog.DialogCode.Accepted.value or grab.code is None:
+                    return
+                if not (grab.code & MODIFIER_MASK):
+                    from PyQt6.QtWidgets import QMessageBox
+
+                    QMessageBox.warning(
+                        self,
+                        APP_NAME,
+                        "Для возврата нужна комбинация с модификатором "
+                        "(например, Ctrl+Alt+P).",
+                    )
+                    return
+                self._pending_revert = grab.code
+                self._refresh_bindings()
+
+            def _apply_revert(self):
+                from PyQt6.QtWidgets import QMessageBox
+
+                if self._pending_revert is None:
+                    QMessageBox.information(
+                        self,
+                        APP_NAME,
+                        "Сначала нажмите «Записать «Вернуть»…» и выберите клавишу.",
+                    )
+                    return
+                ok, message = apply_revert_hotkey(self._pending_revert)
+                if not ok:
+                    QMessageBox.warning(self, APP_NAME, message)
+                    return
+                self._pending_revert = None
+                self._refresh_bindings()
+                QMessageBox.information(
+                    self, APP_NAME, f"Клавиша возврата изменена: {message}"
+                )
+
+            def _clear_revert(self):
+                from PyQt6.QtWidgets import QMessageBox
+
+                ok, message = apply_revert_hotkey(None)
+                if not ok:
+                    QMessageBox.warning(self, APP_NAME, message)
+                    return
+                self._pending_revert = None
+                self._refresh_bindings()
+                QMessageBox.information(self, APP_NAME, "Клавиша возврата снята.")
+
             def _tab_advanced(self):
                 page, form = self._page()
                 self.devices = self._line(
@@ -988,7 +1171,8 @@ class SettingsDialog:
                 info = bindings_info()
                 smart = info.get("smart")
                 force = info.get("force")
-                if smart is None or force is None:
+                revert = info.get("revert")
+                if smart is None or force is None or revert is None:
                     text = (
                         "Служба KDE kglobalaccel недоступна.\n"
                         "Убедитесь, что приложение запущено в сессии KDE Plasma."
@@ -1004,7 +1188,11 @@ class SettingsDialog:
                         f"({', '.join(force) if force else 'не назначено'})\n"
                         f"  клавиша:  {', '.join(force) if force else 'Shift + ' + main}\n\n"
                         "Если отдельная привязка LapSKey Force не сработала, демон "
-                        "всё равно распознаёт физический Shift + основную клавишу."
+                        "всё равно распознаёт физический Shift + основную клавишу.\n\n"
+                        "Вернуть слово\n"
+                        f"  действие: LapSKey Revert "
+                        f"({', '.join(revert) if revert else 'не назначено'})\n"
+                        f"  клавиша:  {', '.join(revert) if revert else '—'}"
                     )
                 _show_text_dialog(self, "Проверка горячих клавиш", text, 620, 360)
 
@@ -1033,6 +1221,13 @@ class SettingsDialog:
                         return
                     self._pending_hotkey = None
                     self._refresh_bindings()
+                if self._pending_revert is not None:
+                    ok, message = apply_revert_hotkey(self._pending_revert)
+                    if not ok:
+                        QMessageBox.warning(self, APP_NAME, message)
+                        return
+                    self._pending_revert = None
+                    self._refresh_bindings()
 
                 cfg = self.cfg
                 cfg.general.log_level = self.log_level.currentText()
@@ -1057,9 +1252,15 @@ class SettingsDialog:
                 cfg.input.selection_max_chars = self.sel_max.value()
 
                 cfg.auto.enabled = self.auto_enabled.isChecked()
+                cfg.auto.mode = self.auto_mode.currentText()
+                cfg.auto.live_enabled = self.auto_live_enabled.isChecked()
+                cfg.auto.live_min_length = self.auto_live_min.value()
+                cfg.auto.live_delay_ms = self.auto_live_delay.value()
+                cfg.auto.live_threshold = self.auto_live_threshold.value()
                 cfg.auto.min_word_length = self.auto_min.value()
                 cfg.auto.score_threshold = self.auto_threshold.value()
                 cfg.auto.delay_ms = self.auto_delay.value()
+                cfg.auto.revert_window_ms = self.auto_revert_window.value()
 
                 cfg.keyboard.devices = parse_list(self.devices.text())
                 cfg.keyboard.exclude = parse_list(self.exclude.text())
@@ -1072,7 +1273,18 @@ class SettingsDialog:
                 try:
                     cfg.mapping.pairs = parse_pairs(self.pairs.text())
                 except ValueError as exc:
-                    QMessageBox.warning(self, "LapSKey", str(exc))
+                    QMessageBox.warning(self, APP_NAME, str(exc))
+                    return
+
+                try:
+                    write_user_words("ru", self.words_ru.toPlainText().splitlines())
+                    write_user_words("en", self.words_en.toPlainText().splitlines())
+                except OSError as exc:
+                    QMessageBox.critical(
+                        self,
+                        APP_NAME,
+                        f"Не удалось сохранить словарь исключений: {exc}",
+                    )
                     return
 
                 try:
@@ -1080,7 +1292,7 @@ class SettingsDialog:
                 except OSError as exc:
                     QMessageBox.critical(
                         self,
-                        "LapSKey",
+                        APP_NAME,
                         f"Не удалось сохранить конфигурацию: {exc}",
                     )
                     return
@@ -1175,8 +1387,15 @@ class TrayController:
                         _lapskey_binary(), ["trigger", "--force", "--quiet"]
                     )
                 )
+                self.revert_action = QAction("Вернуть последнее слово (Ctrl+Alt+P)")
+                self.revert_action.triggered.connect(
+                    lambda: _run_detached(
+                        _lapskey_binary(), ["revert", "--quiet"]
+                    )
+                )
                 self.menu.addAction(self.fix_action)
                 self.menu.addAction(self.force_action)
+                self.menu.addAction(self.revert_action)
                 self.menu.addSeparator()
 
                 self.service_menu = self.menu.addMenu("Служба")

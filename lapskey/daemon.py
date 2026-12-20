@@ -63,6 +63,10 @@ class Daemon:
         self._last_error_notify = 0.0
         self._last_trigger_time = 0.0
         self._last_force_time = 0.0
+        self._last_auto_fix: dict | None = None
+        self._live_task: asyncio.Task | None = None
+        self._live_gen = 0
+        self._live_keys: list | None = None
         self._server: asyncio.AbstractServer | None = None
         self._stop_event = asyncio.Event()
         self._started_at = time.time()
@@ -109,6 +113,7 @@ class Daemon:
             auto_min_length=self.cfg.auto.min_word_length,
             on_hotkey=self._on_hotkey,
             on_word=self._on_word,
+            on_live=self._on_live,
         )
         if not self.monitor.start():
             log.error("input monitor unavailable: %s", self.monitor.error)
@@ -204,10 +209,11 @@ class Daemon:
             config_mod.socket_path().unlink()
 
     # ------------------------------------------------------------- callbacks
-    def _spawn(self, coro) -> None:
+    def _spawn(self, coro) -> asyncio.Task:
         task = asyncio.ensure_future(coro)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+        return task
 
     def _on_hotkey(self) -> None:
         self._spawn(self.trigger(source="hotkey"))
@@ -215,9 +221,102 @@ class Daemon:
     def _on_word(self, word: BufferWord) -> None:
         if not self.cfg.auto.enabled:
             return
+        if self.cfg.auto.mode not in ("boundary", "both"):
+            return
         self._spawn(self._auto_fix(word))
 
+    def _on_live(self, keys: list | None) -> None:
+        self._live_keys = list(keys) if keys else None
+        self._live_gen += 1
+        # Do not cancel a task that may already be injecting: a stale task
+        # notices the generation change after its sleep and exits by itself.
+        self._live_task = None
+        if not self._live_keys:
+            return
+        if not self.cfg.auto.enabled or not self.cfg.auto.live_enabled:
+            return
+        if self.cfg.auto.mode not in ("live", "both"):
+            return
+        if len(self._live_keys) < self.cfg.auto.live_min_length:
+            return
+        self._live_task = self._spawn(
+            self._live_after(self._live_gen, list(self._live_keys))
+        )
+
+    async def _live_after(self, gen: int, keys: list) -> None:
+        await asyncio.sleep(self.cfg.auto.live_delay_ms / 1000.0)
+        if gen != self._live_gen:
+            return
+        if self.monitor is None or not self.cfg.auto.enabled:
+            return
+        if not self.cfg.auto.live_enabled or self.cfg.auto.mode not in ("live", "both"):
+            return
+        if self.monitor.modifiers_held() or self._busy.locked():
+            return
+        layout = await self.layouts.current()
+        lang = layout.lang if layout else None
+        if lang not in ("ru", "en"):
+            return
+        if gen != self._live_gen:
+            return
+        text = mapping.physical_to_text(keys, lang)
+        if not text or not text.isalpha():
+            return
+        decision = self.detector.live_convert(
+            text,
+            lang,
+            min_length=self.cfg.auto.live_min_length,
+            threshold=self.cfg.auto.live_threshold,
+        )
+        if decision is None or decision.target is None:
+            return
+
+        async with self._busy:
+            if gen != self._live_gen or self.monitor.modifiers_held():
+                return
+            try:
+                result = await self._apply(
+                    converted=decision.converted,
+                    target=decision.target,
+                    delete_count=len(keys),
+                    suffix="",
+                    origin="buffer",
+                    allow_clipboard=False,
+                )
+            except LapsKeyError as exc:
+                log.info("live fix skipped: %s", exc)
+                return
+            if gen != self._live_gen:
+                # A key arrived while the text was being retyped.  The layout
+                # switch already happened; do not offer reverting this prefix.
+                log.info("live fix completed after new input; revert disabled")
+                return
+            # Keep the physical key buffer: after the layout switch it already
+            # represents the converted prefix, so the user continues typing
+            # the same word in the new layout.
+            self._last_auto_fix = {
+                "kind": "live",
+                "original": text,
+                "converted": decision.converted,
+                "source_lang": lang,
+                "target": decision.target,
+                "suffix": "",
+                "revert_delete": len(decision.converted),
+                "revert_text": text,
+                "seq": self.monitor.text_event_counter(),
+                "time": time.monotonic(),
+            }
+            self._live_gen += 1
+            log.info(
+                "live-fixed %r -> %r (%s)",
+                text,
+                decision.converted,
+                result["insert"],
+            )
+
     async def _auto_fix(self, word: BufferWord) -> None:
+        if not self.cfg.auto.enabled or self.cfg.auto.mode not in ("boundary", "both"):
+            return
         seq = self.monitor.event_counter() if self.monitor else 0
         await asyncio.sleep(self.cfg.auto.delay_ms / 1000.0)
         if self.monitor is None or self.monitor.event_counter() != seq:
@@ -248,6 +347,7 @@ class Daemon:
             if self.monitor.event_counter() != seq:
                 log.debug("auto: input appeared during the delay, skipped")
                 return
+            done = False
             try:
                 result = await self._apply(
                     converted=decision.converted,
@@ -257,11 +357,25 @@ class Daemon:
                     origin="buffer",
                     allow_clipboard=False,
                 )
+                done = True
                 log.info("auto-fixed %r -> %r (%s)", text, decision.converted, result["insert"])
             except LapsKeyError as exc:
                 log.warning("auto fix failed: %s", exc)
             finally:
                 self.monitor.reset()
+            if done:
+                self._last_auto_fix = {
+                    "kind": "boundary",
+                    "original": text,
+                    "converted": decision.converted,
+                    "source_lang": lang,
+                    "target": decision.target,
+                    "suffix": word.separator,
+                    "revert_delete": len(decision.converted) + (1 if word.separator else 0),
+                    "revert_text": text + word.separator,
+                    "seq": self.monitor.text_event_counter(),
+                    "time": time.monotonic(),
+                }
 
     # ---------------------------------------------------------------- socket
     async def _handle_client(
@@ -310,6 +424,8 @@ class Daemon:
                 selection=bool(request.get("selection")),
                 source=str(request.get("source", "cli")),
             )
+        if command == "revert":
+            return await self.revert(source=str(request.get("source", "cli")))
         if command == "status":
             return await self.status()
         if command == "reload":
@@ -366,6 +482,60 @@ class Daemon:
             "dictionaries": self.detector.dictionary_info(),
             "auto": self.cfg.auto.enabled,
         }
+
+    # ---------------------------------------------------------------- revert
+    async def revert(self, source: str = "cli") -> dict:
+        if self._busy.locked():
+            return {"ok": False, "error": "предыдущее исправление ещё выполняется"}
+        async with self._busy:
+            data = self._last_auto_fix
+            if not data:
+                return {"ok": False, "error": "нечего возвращать"}
+            age_ms = (time.monotonic() - data["time"]) * 1000.0
+            if age_ms > self.cfg.auto.revert_window_ms:
+                self._last_auto_fix = None
+                return {"ok": False, "error": "окно отката уже истекло"}
+            if self.monitor is not None:
+                if self.monitor.text_event_counter() != data["seq"]:
+                    self._last_auto_fix = None
+                    return {"ok": False, "error": "текст уже изменился — откат отменён"}
+            if self.injector is None:
+                return {"ok": False, "error": "эмуляция клавиатуры недоступна"}
+            try:
+                await self._wait_modifiers_released()
+                self._last_auto_fix = None
+                result = await self._apply(
+                    converted=data["revert_text"],
+                    target=data["source_lang"],
+                    delete_count=data["revert_delete"],
+                    suffix="",
+                    origin="buffer",
+                    allow_clipboard=True,
+                )
+                if self.monitor is not None:
+                    self.monitor.reset()
+                word = "".join(ch for ch in data["original"] if ch.isalpha())
+                added = None
+                if word:
+                    added = self.detector.add_user_word(word, data["source_lang"])
+                log.info(
+                    "reverted %r -> %r (%s), dictionary=%s",
+                    data["converted"],
+                    data["original"],
+                    result["insert"],
+                    added or "no",
+                )
+                return {
+                    "ok": True,
+                    "changed": True,
+                    "reverted": data["original"],
+                    "previous": data["converted"],
+                    "dictionary": str(added) if added else None,
+                    "source": source,
+                }
+            except LapsKeyError as exc:
+                log.warning("revert failed: %s", exc)
+                return {"ok": False, "error": str(exc)}
 
     # --------------------------------------------------------------- trigger
     async def trigger(
@@ -516,6 +686,9 @@ class Daemon:
         )
         if self.monitor is not None:
             self.monitor.reset()
+        # A manual fix supersedes the previous automatic one; reverting an old
+        # auto-fix at the new cursor position would corrupt the text.
+        self._last_auto_fix = None
         result.update(
             {
                 "ok": True,

@@ -86,6 +86,7 @@ class InputMonitor:
         auto_min_length: int = 3,
         on_hotkey: Callable[[], None] | None = None,
         on_word: Callable[[BufferWord], None] | None = None,
+        on_live: Callable[[list[KeyStroke] | None], None] | None = None,
     ) -> None:
         self.loop = loop
         self.devices_filter = list(devices or [])
@@ -98,6 +99,7 @@ class InputMonitor:
         self.auto_min_length = auto_min_length
         self.on_hotkey = on_hotkey
         self.on_word = on_word
+        self.on_live = on_live
 
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -115,6 +117,7 @@ class InputMonitor:
         self._dragging = False
         self._last_click_time = 0.0
         self._event_seq = 0
+        self._text_seq = 0
         self._last_shift_fkey = 0.0
         self._last_key_event: tuple[tuple[int, int], float, int] | None = None
         self._error: str | None = None
@@ -202,6 +205,7 @@ class InputMonitor:
                     self._pressed.clear()
                     self._word.clear()
                     self._selection_dirty = False
+                    self._emit_live_locked()
                 return
 
     @staticmethod
@@ -330,6 +334,7 @@ class InputMonitor:
                     self._word_overflow = False
                     self._last_word = []
                     self._selection_dirty = False
+                    self._emit_live_locked()
             return
         if etype == ecodes.EV_REL:
             if code in (ecodes.REL_X, ecodes.REL_Y) and value:  # type: ignore[union-attr]
@@ -343,12 +348,14 @@ class InputMonitor:
             shift = any(code in self._pressed for code in SHIFT_CODES)
             double = now - self._last_click_time <= 0.4
             self._last_click_time = now
+            self._text_seq += 1
             self._word.clear()
             self._word_overflow = False
             self._last_word = []
             self._mouse_down = True
             self._dragging = False
             self._selection_dirty = bool(shift or double)
+            self._emit_live_locked()
 
     def _handle_key(self, code: int, value: int) -> None:
         with self._lock:
@@ -402,13 +409,17 @@ class InputMonitor:
                 return
 
             if code in NAV_CODES:
+                self._text_seq += 1
                 self._word.clear()
                 self._word_overflow = False
                 self._last_word = []
                 self._selection_dirty = bool(shift)
+                self._emit_live_locked()
                 return
             if code == KEY["A"] and ctrl:
+                self._text_seq += 1
                 self._word.clear()
+                self._emit_live_locked()
                 self._selection_dirty = True
                 return
             if code == KEY["SPACE"] and (ctrl or alt or super_):
@@ -417,30 +428,40 @@ class InputMonitor:
                 # the word buffer must survive the shortcut.
                 return
             if ctrl or alt or super_:
+                if code == KEY["BACKSPACE"] or code == KEY["DELETE"]:
+                    self._text_seq += 1
                 self._word.clear()
                 self._word_overflow = False
                 self._selection_dirty = False
+                self._emit_live_locked()
                 return
 
             if code == KEY["SPACE"]:
+                self._text_seq += 1
                 self._finish_word(separator=" ")
                 self._selection_dirty = False
                 return
             if code in BOUNDARY_CODES:
+                self._text_seq += 1
                 self._finish_word(separator="")
                 self._last_word = []
                 self._selection_dirty = False
                 return
             if code == KEY["BACKSPACE"]:
+                self._text_seq += 1
                 if self._word:
                     self._word.pop()
                     self._word_overflow = False
                 self._selection_dirty = False
+                self._emit_live_locked()
                 return
             if code == KEY["DELETE"] or code == KEY["INSERT"]:
+                if code == KEY["DELETE"]:
+                    self._text_seq += 1
                 self._word.clear()
                 self._word_overflow = False
                 self._selection_dirty = False
+                self._emit_live_locked()
                 return
             if code in (
                 KEY["SYSRQ"],
@@ -464,6 +485,7 @@ class InputMonitor:
             effective_shift = shift
             if code in LETTER_CODES and self._caps:
                 effective_shift = not effective_shift
+            self._text_seq += 1
             if len(self._word) < MAX_WORD_LEN:
                 self._word.append(KeyStroke(code=code, shift=effective_shift))
             else:
@@ -472,12 +494,20 @@ class InputMonitor:
                 self._word_overflow = True
             self._selection_dirty = False
             self._last_word = []
+            self._emit_live_locked()
+
+    def _emit_live_locked(self) -> None:
+        if self.on_live is None:
+            return
+        keys = list(self._word) if self._word and not self._word_overflow else None
+        self.loop.call_soon_threadsafe(self.on_live, keys)
 
     def _finish_word(self, separator: str) -> None:
         word = self._word
         overflow = self._word_overflow
         self._word = []
         self._word_overflow = False
+        self._emit_live_locked()
         if not word:
             return
         if overflow:
@@ -577,9 +607,15 @@ class InputMonitor:
         with self._lock:
             return self._event_seq
 
+    def text_event_counter(self) -> int:
+        with self._lock:
+            return self._text_seq
+
     def reset(self) -> None:
         with self._lock:
+            self._text_seq += 1
             self._word.clear()
             self._word_overflow = False
             self._last_word = []
             self._selection_dirty = False
+            self._emit_live_locked()
