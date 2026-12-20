@@ -380,6 +380,80 @@ class DaemonFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["ok"])
         self.assertIn("окно", result["error"])
 
+    async def test_live_fix_short_pronoun(self):
+        monitor = FakeMonitor()
+        layouts = FakeLayouts("en")
+        injector = FakeInjector()
+        daemon = make_daemon(monitor, layouts, FakeClipboard(), injector)
+        daemon.cfg.auto.enabled = True
+        daemon.cfg.auto.live_enabled = True
+        daemon.cfg.auto.live_delay_ms = 0
+        daemon.cfg.auto.live_min_length = 4
+        daemon._live_gen = 1
+
+        await daemon._live_after(1, word_keys("z", "en"))
+
+        self.assertEqual(injector.calls[0], ("backspaces", 1))
+        kind, keys = injector.calls[1]
+        self.assertEqual(kind, "type")
+        self.assertEqual(
+            [code for code, _shift in keys],
+            [k.code for k in word_keys("я", "ru")],
+        )
+        self.assertEqual(layouts.ensured, ["ru"])
+        self.assertIsNotNone(daemon._last_auto_fix)
+        self.assertEqual(daemon._last_auto_fix["original"], "z")
+        self.assertEqual(daemon._last_auto_fix["converted"], "я")
+
+    async def test_live_fix_short_pronoun_with_punctuation_key(self):
+        monitor = FakeMonitor()
+        layouts = FakeLayouts("en")
+        injector = FakeInjector()
+        daemon = make_daemon(monitor, layouts, FakeClipboard(), injector)
+        daemon.cfg.auto.enabled = True
+        daemon.cfg.auto.live_enabled = True
+        daemon.cfg.auto.live_delay_ms = 0
+        daemon._live_gen = 1
+
+        await daemon._live_after(1, word_keys("nt,z", "en"))
+
+        self.assertEqual(injector.calls[0], ("backspaces", 4))
+        kind, keys = injector.calls[1]
+        self.assertEqual(kind, "type")
+        self.assertEqual(
+            [code for code, _shift in keys],
+            [k.code for k in word_keys("тебя", "ru")],
+        )
+
+    async def test_boundary_short_pronoun_bypasses_min_length(self):
+        monitor = FakeMonitor()
+        layouts = FakeLayouts("en")
+        injector = FakeInjector()
+        daemon = make_daemon(monitor, layouts, FakeClipboard(), injector)
+        daemon.cfg.auto.enabled = True
+        daemon.cfg.auto.delay_ms = 0
+        daemon.cfg.auto.min_word_length = 3
+
+        await daemon._auto_fix(
+            BufferWord(keys=word_keys("vs", "en"), separator=" ")
+        )
+
+        self.assertEqual(injector.calls[0], ("backspaces", 3))
+        kind, keys = injector.calls[1]
+        self.assertEqual(kind, "type")
+        self.assertEqual(
+            [code for code, _shift in keys][:-1],
+            [k.code for k in word_keys("мы", "ru")],
+        )
+        self.assertEqual(layouts.ensured, ["ru"])
+
+        injector.calls.clear()
+        layouts.ensured.clear()
+        await daemon._auto_fix(
+            BufferWord(keys=word_keys("gh", "en"), separator=" ")
+        )
+        self.assertEqual(injector.calls, [])
+
     async def test_auto_mode_converts_last_word(self):
         cfg_word = BufferWord(keys=word_keys("ghbdtn", "en"), separator=" ")
         monitor = FakeMonitor()

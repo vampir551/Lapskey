@@ -110,7 +110,9 @@ class Daemon:
             hotkey_ctrl=self.cfg.hotkey.evdev_ctrl,
             hotkey_shift=self.cfg.hotkey.evdev_shift,
             hotkey_alt=self.cfg.hotkey.evdev_alt,
-            auto_min_length=self.cfg.auto.min_word_length,
+            # Length is enforced in _auto_fix with an exception for short
+            # pronouns, so the monitor must forward every word.
+            auto_min_length=1,
             on_hotkey=self._on_hotkey,
             on_word=self._on_word,
             on_live=self._on_live,
@@ -237,8 +239,6 @@ class Daemon:
             return
         if self.cfg.auto.mode not in ("live", "both"):
             return
-        if len(self._live_keys) < self.cfg.auto.live_min_length:
-            return
         self._live_task = self._spawn(
             self._live_after(self._live_gen, list(self._live_keys))
         )
@@ -260,8 +260,11 @@ class Daemon:
         if gen != self._live_gen:
             return
         text = mapping.physical_to_text(keys, lang)
-        if not text or not text.isalpha():
+        if not text or not text.strip():
             return
+        if len(keys) < self.cfg.auto.live_min_length:
+            if self.detector.pronoun_convert(text, lang) is None:
+                return
         decision = self.detector.live_convert(
             text,
             lang,
@@ -332,6 +335,9 @@ class Daemon:
         text = mapping.physical_to_text(word.keys, lang)
         if not text or not text.strip():
             return
+        if len(word.keys) < self.cfg.auto.min_word_length:
+            if self.detector.pronoun_convert(text, lang) is None:
+                return
         decision = self.detector.convert_text(
             text,
             threshold=self.cfg.auto.score_threshold,

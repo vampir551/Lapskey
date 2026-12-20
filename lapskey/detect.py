@@ -133,6 +133,60 @@ SUFFIXES = {
     ),
 }
 
+# Pronouns and pronominal adjectives are short and extremely frequent, so they
+# deserve an explicit exception to the minimum word length.  A pronoun typed
+# in the wrong layout must be fixed even when it has only one or two letters
+# ("z" -> "я", "vs" -> "мы") or uses punctuation keys for Russian letters
+# ("nt,z" -> "тебя", "b[" -> "их").
+PRONOUNS = {
+    "ru": frozenset(
+        """
+        я меня мне мной мною
+        ты тебя тебе тобой тобою
+        он его ему им нём нем
+        она её ее ей ею ней
+        оно
+        мы нас нам нами
+        вы вас вам вами
+        они их им ими них
+        него неё нее нему ним нею ними
+        себя себе собой собою
+        мой моя моё мое мои моего моему моим моём моем мою моей моих моими
+        твой твоя твоё твое твои твоего твоему твоим твоём твоем твою твоей твоих твоими
+        наш наша наше наши нашего нашему нашим нашем нашу нашей наших нашими
+        ваш ваша ваше ваши вашего вашему вашим вашем вашу вашей ваших вашими
+        свой своя своё свое свои своего своему своим своём своем свою своей своих своими
+        сам сама само сами самого самому самим самом саму самой самих самими
+        самый самая самое самые самого самому самым самом самую самой самых самыми
+        кто кого кому кем ком
+        что чего чему чем
+        который которая которое которые которого которой которому которым котором которую которых которыми
+        какой какая какое какие какого какой какому каким каком какую каких какими
+        чей чья чьё чье чьи чьего чьей чьему чьим чьём чьем чью чьих чьими
+        этот эта это эти этого этой этому этим этом эту этих этими
+        тот та то те того той тому тем том ту тех теми
+        весь вся всё все всего всей всему всем всём всю всех всеми
+        каждый каждая каждое каждые каждого каждой каждому каждым каждом каждую каждых каждыми
+        любой любая любое любые любого любой любому любым любом любую любых любыми
+        иной иная иное иные иного иной иному иным ином иную иных иными
+        другой другая другое другие другого другой другому другим другом другую других другими
+        """.split()
+    ),
+    "en": frozenset(
+        """
+        i me my mine myself
+        you your yours yourself yourselves
+        he him his himself
+        she her hers herself
+        it its itself
+        we us our ours ourselves
+        they them their theirs themselves
+        this that these those
+        who whom whose which what
+        """.split()
+    ),
+}
+
 MAX_DICT_FILE_BYTES = 32 * 1024 * 1024
 
 
@@ -510,6 +564,87 @@ class Detector:
         _converted, decision = self._convert_chunk(word, threshold, force)
         return decision
 
+    def pronoun_convert(
+        self,
+        text: str,
+        source_lang: str,
+        force: bool = False,
+    ) -> WordDecision | None:
+        """Convert a pronoun typed in the wrong layout.
+
+        Pronoun forms are whitelisted per language.  The shortcut applies only
+        when the source text is not a common word/pronoun of its own language,
+        so real words such as Russian "и" or "это" are never touched.
+        """
+        if source_lang not in ("ru", "en") or not text:
+            return None
+        source = mapping.script_of(text)
+        if source is None or source != source_lang:
+            return None
+        target = mapping.other_script(source)
+        letters = "".join(WORD_RE.findall(text))
+        if not letters:
+            return None
+        lower_letters = letters.lower()
+        if (
+            lower_letters in COMMON_WORDS[source]
+            or lower_letters in PRONOUNS[source]
+            or text.lower() in PRONOUNS[source]
+        ):
+            return None
+        if self.is_user_word(text, source) or self.is_user_word(letters, source):
+            return None
+
+        # Full translation handles Russian letters on punctuation keys
+        # ("b[" -> "их", "'nj" -> "это"); letters-only is the fallback for
+        # layouts where punctuation was typed literally.
+        full = mapping.translate_text(text, target)
+        letters_only = mapping.translate_letters(text, target)
+        candidate = None
+        for form in (full, letters_only):
+            if form.lower() in PRONOUNS[target]:
+                candidate = form
+                break
+        if candidate is None:
+            return None
+        return WordDecision(
+            original=text,
+            converted=candidate,
+            source=source,
+            target=target,
+            convert=True,
+            original_score=self.score(letters, source),
+            converted_score=self.score(candidate, target),
+            force=force,
+        )
+
+    def _pick_translation(
+        self,
+        chunk: str,
+        target: str,
+        original_score: float,
+    ) -> tuple[str, float, bool]:
+        letters_only = mapping.translate_letters(chunk, target)
+        full = mapping.translate_text(chunk, target)
+        if full == chunk:
+            full = letters_only
+
+        # A real word has no punctuation in its middle.  Without this penalty
+        # "vj;yj" would prefer the letters-only form "мо;но" (two short words)
+        # over the correct "можно".
+        score_letters = self.score_text(letters_only, target) - 20 * _internal_punct(letters_only)
+        score_full = self.score_text(full, target) - 20 * _internal_punct(full)
+
+        letters_ok = self._candidate_plausible(letters_only, target, original_score)
+        full_ok = self._candidate_plausible(full, target, original_score)
+
+        # Prefer the full layout translation on a tie: this is what turns the
+        # trailing "?" into ",", while a "." or "," still wins the letters-only
+        # form because the resulting word ("приветю", "приветб") is not real.
+        if score_full >= score_letters and (full_ok or not letters_ok):
+            return full, score_full, full_ok
+        return letters_only, score_letters, letters_ok
+
     def live_convert(
         self,
         text: str,
@@ -523,25 +658,33 @@ class Detector:
         impossible in its current language (not a word and not a prefix of
         one), while the other layout must be a valid word or prefix.
         """
-        if source_lang not in ("ru", "en"):
+        if source_lang not in ("ru", "en") or not text:
             return None
-        if len(text) < min_length or not text.isalpha():
+        pronoun = self.pronoun_convert(text, source_lang)
+        if pronoun is not None:
+            return pronoun
+        if len(text) < min_length or not WORD_RE.search(text):
             return None
         source = mapping.script_of(text)
         if source is None or source != source_lang:
             return None
         if self.is_word(text, source) or self.is_prefix(text, source):
             return None
-        if self.is_user_word(text, source):
+        letters = "".join(WORD_RE.findall(text))
+        if self.is_user_word(text, source) or self.is_user_word(letters, source):
             return None
         target = mapping.other_script(source)
-        candidate = mapping.translate_letters(text, target)
-        if candidate == text:
+        if _internal_punct(text):
+            original_score = self.score(letters, source)
+        else:
+            original_score = self.score_text(text, source)
+        candidate, converted_score, _plausible = self._pick_translation(
+            text, target, original_score
+        )
+        if candidate == text or not candidate.isalpha():
             return None
         if not self.is_prefix(candidate, target):
             return None
-        original_score = self.score(text, source)
-        converted_score = self.score(candidate, target)
         if converted_score - original_score < threshold:
             return None
         return WordDecision(
@@ -631,10 +774,9 @@ class Detector:
                 converted_score=0.0,
             )
 
-        letters_only = mapping.translate_letters(chunk, target)
-        full = mapping.translate_text(chunk, target)
-        if full == chunk:
-            full = letters_only
+        pronoun = self.pronoun_convert(chunk, script, force)
+        if pronoun is not None:
+            return pronoun.converted, pronoun
 
         # Score the source without the "fake word" effect of punctuation that
         # really represents letters in the other layout ("e;t" -> "уже").
@@ -643,22 +785,9 @@ class Detector:
         else:
             original_score = self.score_text(chunk, script)
 
-        # A real word has no punctuation in its middle.  Without this penalty
-        # "vj;yj" would prefer the letters-only form "мо;но" (two short words)
-        # over the correct "можно".
-        score_letters = self.score_text(letters_only, target) - 20 * _internal_punct(letters_only)
-        score_full = self.score_text(full, target) - 20 * _internal_punct(full)
-
-        letters_ok = self._candidate_plausible(letters_only, target, original_score)
-        full_ok = self._candidate_plausible(full, target, original_score)
-
-        # Prefer the full layout translation on a tie: this is what turns the
-        # trailing "?" into ",", while a "." or "," still wins the letters-only
-        # form because the resulting word ("приветю", "приветб") is not real.
-        if score_full >= score_letters and (full_ok or not letters_ok):
-            candidate, best_score, plausible = full, score_full, full_ok
-        else:
-            candidate, best_score, plausible = letters_only, score_letters, letters_ok
+        candidate, best_score, plausible = self._pick_translation(
+            chunk, target, original_score
+        )
 
         single = len(chunk) == 1 and chunk.isalpha()
         if single:

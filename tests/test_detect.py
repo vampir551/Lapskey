@@ -80,6 +80,41 @@ class DetectorTests(unittest.TestCase):
         self.assertFalse(self.convert("a").changed)
 
 
+    def test_short_pronouns_and_punctuation_keys(self):
+        cases = {
+            "z": "я",
+            "vs": "мы",
+            "ns": "ты",
+            "jy": "он",
+            "ds": "вы",
+            "b[": "их",
+            "nt,z": "тебя",
+            "'nj": "это",
+            "yb[": "них",
+            "dc`": "всё",
+        }
+        for original, expected in cases.items():
+            with self.subTest(original=original):
+                decision = self.detector.convert_text(
+                    original, threshold=5.0, source_lang="en"
+                )
+                self.assertTrue(decision.changed)
+                self.assertEqual(decision.converted, expected)
+                live = self.detector.live_convert(original, "en", 4, 6.0)
+                self.assertIsNotNone(live)
+                self.assertEqual(live.converted, expected)
+        for correct in ("я", "мы", "это", "всё"):
+            self.assertFalse(
+                self.detector.convert_text(
+                    correct, threshold=5.0, source_lang="ru"
+                ).changed
+            )
+
+    def test_live_handles_russian_letters_on_punctuation_keys(self):
+        live = self.detector.live_convert("vj;yj", "en", 4, 6.0)
+        self.assertIsNotNone(live)
+        self.assertEqual(live.converted, "можно")
+
     def test_prefixes(self):
         self.assertTrue(self.detector.is_prefix("прив", "ru"))
         self.assertTrue(self.detector.is_prefix("ghbdtn", "en") is False)
