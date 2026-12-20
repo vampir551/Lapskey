@@ -105,6 +105,9 @@ class AutoConfig:
     live_delay_ms: int = 350
     live_threshold: float = 6.0
     revert_window_ms: int = 15000
+    # Programs where automatic conversion is disabled.  Manual hotkeys
+    # (F12 / Shift+F12 / revert) continue to work there.
+    exclude_apps: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -344,6 +347,9 @@ live_min_length = 4
 live_delay_ms = 350
 live_threshold = 6.0
 revert_window_ms = 15000
+# Programs where auto mode is disabled; manual hotkeys still work.
+# Match resourceClass / resourceName / desktop file, e.g. ["dota2", "firefox"].
+exclude_apps = []
 
 [keyboard]
 devices = []                    # empty = every readable keyboard

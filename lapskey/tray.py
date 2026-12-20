@@ -912,6 +912,22 @@ class SettingsDialog:
                     120000,
                     " мс",
                 )
+                self.auto_exclude_apps = QPlainTextEdit(
+                    "\n".join(self.cfg.auto.exclude_apps)
+                )
+                self.auto_exclude_apps.setPlaceholderText(
+                    "по одной в строке: dota2, firefox, telegramdesktop"
+                )
+                self.auto_exclude_apps.setFixedHeight(72)
+                form.addRow("Не включать авторежим в программах:", self.auto_exclude_apps)
+                apps_hint = QLabel(
+                    "В этих программах live-режим и исправление после пробела "
+                    "выключены. Ручные клавиши F12 / Shift+F12 / Ctrl+Alt+P "
+                    "продолжают работать. Можно указать имя окна (resourceClass), "
+                    "например dota2, firefox или org.telegram.desktop."
+                )
+                apps_hint.setWordWrap(True)
+                form.addRow(apps_hint)
                 return page
 
             def _tab_dictionary(self):
@@ -1269,6 +1285,9 @@ class SettingsDialog:
                 cfg.auto.score_threshold = self.auto_threshold.value()
                 cfg.auto.delay_ms = self.auto_delay.value()
                 cfg.auto.revert_window_ms = self.auto_revert_window.value()
+                cfg.auto.exclude_apps = parse_list(
+                    self.auto_exclude_apps.toPlainText()
+                )
 
                 cfg.keyboard.devices = parse_list(self.devices.text())
                 cfg.keyboard.exclude = parse_list(self.exclude.text())
@@ -1401,9 +1420,20 @@ class TrayController:
                         _lapskey_binary(), ["revert", "--quiet"]
                     )
                 )
+                self.exclude_app_action = QAction(
+                    "Добавить активную программу в исключения авторежима"
+                )
+                self.exclude_app_action.triggered.connect(
+                    lambda: _run_detached(
+                        _lapskey_binary(),
+                        ["apps", "add", "--active", "--quiet"],
+                    )
+                )
                 self.menu.addAction(self.fix_action)
                 self.menu.addAction(self.force_action)
                 self.menu.addAction(self.revert_action)
+                self.menu.addSeparator()
+                self.menu.addAction(self.exclude_app_action)
                 self.menu.addSeparator()
 
                 self.service_menu = self.menu.addMenu("Служба")

@@ -14,6 +14,7 @@ from pathlib import Path
 
 from . import config as config_mod
 from . import mapping
+from .active_window import ActiveWindow, ActiveWindowTracker
 from .clipboard import TEXT_TYPES, Clipboard, ClipboardSnapshot
 from .config import Config
 from .detect import Detector
@@ -64,6 +65,7 @@ class Daemon:
         self._last_trigger_time = 0.0
         self._last_force_time = 0.0
         self._last_auto_fix: dict | None = None
+        self.active_windows: ActiveWindowTracker | None = None
         self._live_task: asyncio.Task | None = None
         self._live_gen = 0
         self._live_keys: list | None = None
@@ -79,6 +81,11 @@ class Daemon:
             log.warning("%s", warning)
 
         await asyncio.to_thread(self.detector.load_dictionaries)
+
+        self.active_windows = ActiveWindowTracker(
+            asyncio.get_running_loop(), on_change=self._on_active_window_changed
+        )
+        await self.active_windows.start()
 
         try:
             self.injector = await asyncio.to_thread(
@@ -205,6 +212,8 @@ class Daemon:
             task.cancel()
         if self.monitor is not None:
             await asyncio.to_thread(self.monitor.stop)
+        if self.active_windows is not None:
+            await self.active_windows.stop()
         if self.injector is not None:
             self.injector.close()
         with contextlib.suppress(OSError):
@@ -220,10 +229,30 @@ class Daemon:
     def _on_hotkey(self) -> None:
         self._spawn(self.trigger(source="hotkey"))
 
+    def _active_excluded(self) -> bool:
+        tracker = self.active_windows
+        if tracker is None:
+            return False
+        return tracker.excluded(self.cfg.auto.exclude_apps)
+
+    def _on_active_window_changed(self, active: ActiveWindow | None) -> None:
+        if self._active_excluded():
+            # Invalidate a pending live timer immediately; a task which is
+            # already injecting checks this again before reporting success.
+            self._live_gen += 1
+            self._live_task = None
+            log.debug(
+                "auto suppressed in excluded app: %s",
+                active.display_name if active else "unknown",
+            )
+
     def _on_word(self, word: BufferWord) -> None:
         if not self.cfg.auto.enabled:
             return
         if self.cfg.auto.mode not in ("boundary", "both"):
+            return
+        if self._active_excluded():
+            log.debug("auto: excluded app, boundary fix skipped")
             return
         self._spawn(self._auto_fix(word))
 
@@ -239,6 +268,9 @@ class Daemon:
             return
         if self.cfg.auto.mode not in ("live", "both"):
             return
+        if self._active_excluded():
+            log.debug("auto: excluded app, live fix skipped")
+            return
         self._live_task = self._spawn(
             self._live_after(self._live_gen, list(self._live_keys))
         )
@@ -250,6 +282,9 @@ class Daemon:
         if self.monitor is None or not self.cfg.auto.enabled:
             return
         if not self.cfg.auto.live_enabled or self.cfg.auto.mode not in ("live", "both"):
+            return
+        if self._active_excluded():
+            log.debug("auto: excluded app, live fix skipped after delay")
             return
         if self.monitor.modifiers_held() or self._busy.locked():
             return
@@ -275,7 +310,11 @@ class Daemon:
             return
 
         async with self._busy:
-            if gen != self._live_gen or self.monitor.modifiers_held():
+            if (
+                gen != self._live_gen
+                or self.monitor.modifiers_held()
+                or self._active_excluded()
+            ):
                 return
             try:
                 result = await self._apply(
@@ -320,10 +359,16 @@ class Daemon:
     async def _auto_fix(self, word: BufferWord) -> None:
         if not self.cfg.auto.enabled or self.cfg.auto.mode not in ("boundary", "both"):
             return
+        if self._active_excluded():
+            log.debug("auto: excluded app, boundary fix skipped")
+            return
         seq = self.monitor.event_counter() if self.monitor else 0
         await asyncio.sleep(self.cfg.auto.delay_ms / 1000.0)
         if self.monitor is None or self.monitor.event_counter() != seq:
             log.debug("auto: user kept typing, skipped")
+            return
+        if self._active_excluded():
+            log.debug("auto: excluded app, boundary fix skipped after delay")
             return
         if self.monitor.modifiers_held() or self._busy.locked():
             return
@@ -354,8 +399,8 @@ class Daemon:
         delete_count = len(word.keys) + (1 if word.separator else 0)
 
         async with self._busy:
-            if self.monitor.event_counter() != seq:
-                log.debug("auto: input appeared during the delay, skipped")
+            if self.monitor.event_counter() != seq or self._active_excluded():
+                log.debug("auto: input appeared or app changed during the delay, skipped")
                 return
             done = False
             try:
@@ -448,6 +493,8 @@ class Daemon:
 
     async def status(self) -> dict:
         layout = await self.layouts.current()
+        tracker = self.active_windows
+        active = tracker.current() if tracker is not None else None
         return {
             "ok": True,
             "pid": os.getpid(),
@@ -491,6 +538,13 @@ class Daemon:
             ),
             "dictionaries": self.detector.dictionary_info(),
             "auto": self.cfg.auto.enabled,
+            "active_window": active.as_dict() if active else None,
+            "active_tracking": bool(tracker and tracker.service_running),
+            "active_tracking_error": (
+                tracker.error if tracker is not None else None
+            ),
+            "exclude_apps": list(self.cfg.auto.exclude_apps),
+            "active_excluded": self._active_excluded(),
         }
 
     # ---------------------------------------------------------------- revert

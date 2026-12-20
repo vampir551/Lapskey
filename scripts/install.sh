@@ -79,7 +79,7 @@ info "LapSKey: установка в $APP_DIR"
 # --------------------------------------------------------------- dependencies
 if (( INSTALL_DEPS )); then
     if command -v pacman >/dev/null; then
-        DEPS=(python-evdev python-pyqt6 wl-clipboard libnotify hunspell hunspell-en_us hunspell-ru)
+        DEPS=(python-evdev python-pyqt6 python-dbus python-gobject wl-clipboard libnotify hunspell hunspell-en_us hunspell-ru)
         MISSING=()
         for pkg in "${DEPS[@]}"; do
             pacman -Qq "$pkg" >/dev/null 2>&1 || MISSING+=("$pkg")

@@ -6,6 +6,7 @@ import unittest
 from unittest import mock
 from pathlib import Path
 
+from lapskey.active_window import ActiveWindow, is_excluded
 from lapskey.config import Config
 from lapskey.daemon import Daemon
 from lapskey.detect import Detector
@@ -78,6 +79,9 @@ class FakeMonitor:
     def modifiers_held(self):
         return False
 
+    def pressed_modifier_names(self):
+        return []
+
     def event_counter(self):
         return 0
 
@@ -89,6 +93,19 @@ class FakeMonitor:
         self.text_seq += 1
         self.word = None
         self.selection = False
+
+
+class FakeTracker:
+    def __init__(self, window=None):
+        self.window = window
+        self.service_running = True
+        self.error = None
+
+    def current(self):
+        return self.window
+
+    def excluded(self, patterns):
+        return is_excluded(self.window, patterns)
 
 
 class FakeLayouts:
@@ -541,6 +558,60 @@ class DaemonFlowTests(unittest.IsolatedAsyncioTestCase):
             [k.code for k in word_keys("dota", "en")],
         )
         self.assertEqual(layouts.ensured, ["en"])
+
+    async def test_auto_is_disabled_in_excluded_app(self):
+        monitor = FakeMonitor()
+        layouts = FakeLayouts("en")
+        injector = FakeInjector()
+        daemon = make_daemon(monitor, layouts, FakeClipboard(), injector)
+        daemon.active_windows = FakeTracker(ActiveWindow(resource_class="dota2"))
+        daemon.cfg.auto.enabled = True
+        daemon.cfg.auto.exclude_apps = ["dota2"]
+        daemon.cfg.auto.delay_ms = 0
+        daemon.cfg.auto.live_delay_ms = 0
+
+        word = BufferWord(keys=word_keys("ghbdtn", "en"), separator=" ")
+        daemon._on_word(word)
+        await asyncio.sleep(0.05)
+        await daemon._auto_fix(word)
+        daemon._live_gen = 1
+        await daemon._live_after(1, word_keys("ghbdtn", "en"))
+
+        self.assertEqual(injector.calls, [])
+        self.assertEqual(layouts.ensured, [])
+
+    async def test_manual_hotkey_still_works_in_excluded_app(self):
+        monitor = FakeMonitor(
+            word=BufferWord(keys=word_keys("ghbdtn", "en"), separator="")
+        )
+        layouts = FakeLayouts("en")
+        injector = FakeInjector()
+        daemon = make_daemon(monitor, layouts, FakeClipboard(), injector)
+        daemon.active_windows = FakeTracker(ActiveWindow(resource_class="dota2"))
+        daemon.cfg.auto.enabled = True
+        daemon.cfg.auto.exclude_apps = ["dota2"]
+
+        result = await daemon.trigger()
+
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["changed"])
+        self.assertEqual(result["converted"], "привет")
+        self.assertEqual(layouts.ensured, ["ru"])
+
+    async def test_status_reports_active_app(self):
+        monitor = FakeMonitor()
+        layouts = FakeLayouts("en")
+        daemon = make_daemon(monitor, layouts, FakeClipboard(), FakeInjector())
+        daemon.active_windows = FakeTracker(
+            ActiveWindow(resource_class="dota2", caption="Dota 2")
+        )
+        daemon.cfg.auto.exclude_apps = ["dota2"]
+
+        status = await daemon.status()
+
+        self.assertEqual(status["active_window"]["resource_class"], "dota2")
+        self.assertTrue(status["active_excluded"])
+        self.assertEqual(status["exclude_apps"], ["dota2"])
 
     async def test_auto_mode_converts_last_word(self):
         cfg_word = BufferWord(keys=word_keys("ghbdtn", "en"), separator=" ")

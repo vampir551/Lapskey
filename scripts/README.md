@@ -51,6 +51,9 @@ lapskey revert
 lapskey words list
 lapskey words add ghbdtn --lang en
 lapskey words remove ghbdtn --lang en
+lapskey apps list
+lapskey apps add dota2
+lapskey apps remove dota2
 systemctl --user restart lapskey
 systemctl --user restart lapskey-tray
 ```
@@ -60,9 +63,9 @@ systemctl --user restart lapskey-tray
 Собирает архивы релиза из текущего `git HEAD`:
 
 ```bash
-./scripts/build-release.sh 0.2.3
+./scripts/build-release.sh 0.3.0
 ```
 
-Создаёт `dist/lapskey-0.2.3.tar.gz`, стабильный `dist/lapskey.tar.gz` и
+Создаёт `dist/lapskey-0.3.0.tar.gz`, стабильный `dist/lapskey.tar.gz` и
 `dist/SHA256SUMS`. Обычно запускается автоматически из
 `.github/workflows/release.yml` при пуше тега `v*`.

@@ -12,6 +12,7 @@ from pathlib import Path
 
 from . import __version__, config as config_mod, mapping
 from .config import Config
+from .active_window import app_variants
 from .detect import Detector, read_user_words
 from .layout import KdeLayouts
 from .util import LapsKeyError, decode, run_command, which
@@ -171,6 +172,106 @@ def cmd_words(args: argparse.Namespace, cfg: Config) -> int:
     return 0
 
 
+def cmd_apps(args: argparse.Namespace, cfg: Config) -> int:
+    action = args.action
+    quiet = bool(getattr(args, "quiet", False))
+    if action == "list":
+        apps = list(cfg.auto.exclude_apps)
+        print("Исключения авторежима:")
+        if apps:
+            for item in apps:
+                print(f"  {item}")
+        else:
+            print("  (пусто)")
+        try:
+            status = asyncio.run(_request({"cmd": "status"}, timeout=1.5))
+        except (LapsKeyError, RuntimeError):
+            status = None
+        if status and status.get("ok"):
+            active = status.get("active_window") or {}
+            ident = (
+                active.get("resource_class")
+                or active.get("resource_name")
+                or active.get("desktop_file")
+                or ""
+            )
+            if ident:
+                caption = active.get("caption") or ""
+                extra = f" ({caption})" if caption else ""
+                print(f"Активная программа: {ident}{extra}")
+                if status.get("active_excluded"):
+                    print("  авторежим здесь выключен (ручные клавиши работают)")
+            else:
+                error = status.get("active_tracking_error")
+                if error:
+                    print(f"Активная программа: неизвестно ({error})")
+        return 0
+
+    name = (args.name or "").strip()
+    if args.active:
+        try:
+            status = asyncio.run(_request({"cmd": "status"}, timeout=2.0))
+        except (LapsKeyError, RuntimeError) as exc:
+            if not quiet:
+                print(f"lapskey: {exc}", file=sys.stderr)
+            return 1
+        active = (status or {}).get("active_window") or {}
+        name = (
+            active.get("resource_class")
+            or active.get("resource_name")
+            or active.get("desktop_file")
+            or ""
+        ).strip()
+        if not name:
+            if not quiet:
+                print(
+                    "Не удалось определить активную программу "
+                    "(KWin Scripting или D-Bus недоступны).",
+                    file=sys.stderr,
+                )
+            return 1
+    if not name:
+        print("нужно указать программу или --active", file=sys.stderr)
+        return 2
+
+    apps = list(cfg.auto.exclude_apps)
+    if action == "add":
+        if any(app_variants(name) & app_variants(existing) for existing in apps):
+            if not quiet:
+                print(f"Уже в исключениях: {name}")
+            return 0
+        apps.append(name)
+    else:
+        kept = [
+            existing
+            for existing in apps
+            if not (app_variants(name) & app_variants(existing))
+        ]
+        if len(kept) == len(apps):
+            if not quiet:
+                print(f"Нет в исключениях: {name}", file=sys.stderr)
+            return 1
+        apps = kept
+    cfg.auto.exclude_apps = apps
+    try:
+        path = config_mod.save(cfg)
+    except OSError as exc:
+        print(f"Не удалось сохранить конфигурацию: {exc}", file=sys.stderr)
+        return 1
+
+    async def reload_daemon() -> None:
+        try:
+            await _request({"cmd": "reload"}, timeout=10.0)
+        except LapsKeyError:
+            pass
+
+    asyncio.run(reload_daemon())
+    if not quiet:
+        verb = "добавлено" if action == "add" else "удалено"
+        print(f"{verb}: {name} [{path}]")
+    return 0
+
+
 def cmd_status(args: argparse.Namespace, cfg: Config) -> int:
     try:
         result = asyncio.run(_request({"cmd": "status"}))
@@ -214,6 +315,27 @@ def cmd_status(args: argparse.Namespace, cfg: Config) -> int:
     else:
         print("Layout:         неизвестно (org.kde.keyboard недоступен)")
     print(f"Auto mode:      {'on' if result.get('auto') else 'off'}")
+    excl = result.get("exclude_apps") or []
+    if excl:
+        print(f"Exclude apps:   {', '.join(str(x) for x in excl)}")
+    active = result.get("active_window")
+    if active:
+        ident = (
+            active.get("resource_class")
+            or active.get("resource_name")
+            or active.get("desktop_file")
+            or "—"
+        )
+        caption = active.get("caption") or ""
+        extra = f" ({caption})" if caption else ""
+        suffix = (
+            " [авторежим выключен]"
+            if result.get("active_excluded")
+            else ""
+        )
+        print(f"Active app:     {ident}{extra}{suffix}")
+    elif result.get("active_tracking_error"):
+        print(f"Active app:     неизвестно ({result['active_tracking_error']})")
     print("Dictionaries:")
     for item in result.get("dictionaries") or []:
         print(f"  - {item}")
@@ -392,6 +514,45 @@ async def _doctor(cfg: Config) -> int:
                 "нужен KDE Plasma (Wayland/X11) и активная сессия",
             )
 
+    try:
+        import dbus  # noqa: F401
+        from dbus.mainloop.glib import DBusGMainLoop  # noqa: F401
+        from gi.repository import GLib  # noqa: F401
+
+        ok("python-dbus / python-gobject доступны (исключения программ)")
+    except Exception as exc:  # noqa: BLE001
+        warn(
+            f"исключения программ недоступны: {exc}",
+            "sudo pacman -S python-dbus python-gobject",
+        )
+
+    if which("gdbus"):
+        try:
+            rc, out, err = await run_command(
+                [
+                    "gdbus",
+                    "call",
+                    "--session",
+                    "--dest",
+                    "org.kde.KWin",
+                    "--object-path",
+                    "/Scripting",
+                    "--method",
+                    "org.kde.kwin.Scripting.isScriptLoaded",
+                    "lapskey-active-window",
+                ],
+                timeout=2.0,
+            )
+            if rc == 0:
+                ok("KWin Scripting доступен (отслеживание активной программы)")
+            else:
+                warn(
+                    "KWin Scripting недоступен: исключения программ не работают",
+                    decode(err) or "проверьте KDE Plasma 6 / KWin",
+                )
+        except LapsKeyError as exc:
+            warn(f"KWin Scripting: {exc}")
+
     for tool, hint in (
         ("wl-paste", "sudo pacman -S wl-clipboard"),
         ("wl-copy", "sudo pacman -S wl-clipboard"),
@@ -550,6 +711,18 @@ def build_parser() -> argparse.ArgumentParser:
     words.add_argument("word", nargs="?")
     words.add_argument("--lang", choices=["ru", "en"])
 
+    apps = sub.add_parser(
+        "apps", help="программы, где авторежим выключен (ручные клавиши работают)"
+    )
+    apps.add_argument("action", choices=["list", "add", "remove"])
+    apps.add_argument("name", nargs="?", help="resourceClass или имя .desktop")
+    apps.add_argument(
+        "--active",
+        action="store_true",
+        help="взять идентификатор активной сейчас программы",
+    )
+    apps.add_argument("--quiet", action="store_true")
+
     status = sub.add_parser("status", help="состояние демона")
     status.add_argument("--json", action="store_true")
 
@@ -581,6 +754,7 @@ def main(argv: list[str] | None = None) -> int:
         "trigger": cmd_trigger,
         "revert": cmd_revert,
         "words": cmd_words,
+        "apps": cmd_apps,
         "status": cmd_status,
         "convert": cmd_convert,
         "stop": cmd_stop,

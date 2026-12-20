@@ -12,6 +12,7 @@ class ConfigSaveTests(unittest.TestCase):
         cfg.general.log_level = "debug"
         cfg.fix.score_threshold = 2.75
         cfg.auto.enabled = True
+        cfg.auto.exclude_apps = ["dota2", "firefox"]
         cfg.mapping.pairs = [["q", "й"], ["[", "х"]]
         cfg.keyboard.exclude = ["lapskey", "ydotool"]
         cfg.dictionaries.files = ["/tmp/words ru.txt"]
@@ -23,6 +24,7 @@ class ConfigSaveTests(unittest.TestCase):
         self.assertEqual(loaded.general.log_level, "debug")
         self.assertEqual(loaded.fix.score_threshold, 2.75)
         self.assertTrue(loaded.auto.enabled)
+        self.assertEqual(loaded.auto.exclude_apps, ["dota2", "firefox"])
         self.assertEqual(loaded.mapping.pairs, [["q", "й"], ["[", "х"]])
         self.assertEqual(loaded.keyboard.exclude, ["lapskey", "ydotool"])
         self.assertEqual(loaded.dictionaries.files, ["/tmp/words ru.txt"])
